@@ -82,7 +82,7 @@ def add_instrumental_offset(flux, offset_mean=0, offset_std = 0.0001):
     flux_with_offset = flux + offset
     return flux_with_offset
 
-def generate_single_light_curve(tic_id=None, period=1.0, duration=0.1, depth=0.01, eccentricity=0.0, omega = 0.0, limb_dark_coeff= [0.3, 0.3], noise_level = 0.0005, variability_amplitude = 0.001, t_length = 15, cadence = 0.02):
+def generate_single_light_curve(tic_id=None, period=1.0, duration=0.1, depth=0.01, eccentricity=0.0, omega = 0.0, limb_dark_coeff= [0.3, 0.3], noise_level = 0.0005, variability_amplitude = 0.001, t_length = 40, cadence = 0.02):
 
     # makes complete synthetic light curve
 
@@ -245,7 +245,8 @@ def generate_synthetic_negative_dataset(n_samples=1000, output_path='synthetic_n
             flux = flux / np.mean(flux)
             
             # Ensure we have the right shape (2000, 1)
-            flux = flux.reshape(-1, 1)
+            #flux = flux.reshape(-1, 1)
+            #Removed cuz it produces 1d arrays of shape (2000,). But then it assumes 2k points. inconsisntent
             
             dataset.append(flux)
             
@@ -284,32 +285,4 @@ if __name__ == "__main__":
         n_samples=5000,
         output_path='synthetic_negative_vectors.npy'
     )
-        
-        dataset.append(flux)
-        metadata_list.append(metadata)
-        
-        if (i + 1) % 100 == 0:
-            print(f"Generated {i+1}/{n_samples} light curves...")
-    
-    dataset_array = np.array(dataset)
-    
-    # Save dataset
-    np.save(output_path, dataset_array)
-    
-    print(f"\nDataset generation complete!")
-    print(f"Saved synthetic dataset to {output_path} with shape {dataset_array.shape}")
-    print(f"Dataset contains {len(dataset_array)} synthetic light curves")
-    
-    return dataset_array, metadata_list
 
-if __name__ == "__main__":
-    generate_synthetic_dataset(
-        n_samples=5000,  
-        output_path='synthetic_positive_vectors.npy',
-        min_period=0.5,
-        max_period=15.0,
-        min_depth=0.0001,
-        max_depth=0.05,
-        min_duration=0.05,
-        max_duration=0.3
-    )   
