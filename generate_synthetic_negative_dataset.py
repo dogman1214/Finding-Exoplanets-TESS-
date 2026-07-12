@@ -69,3 +69,5 @@ if __name__ == "__main__":
         n_samples=20000,
         output_path='synthetic_negative_vectors.npy'
     )
+
+

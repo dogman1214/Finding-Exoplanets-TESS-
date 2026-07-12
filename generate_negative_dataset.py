@@ -13,6 +13,7 @@ import io
 import sys
 import os
 import json
+import csv  # Added missing import
 from pipeline import process_single_target
 
 def fetch_excluded_tics():
@@ -52,14 +53,14 @@ def fetch_excluded_tics():
                     if tic_col is None:
                         print("Warning: Could not find TIC column in TOI catalog")
                         return excluded
-                else:
-                    tic_col = 'TIC'
-                
+                    else:
+                        tic_col = 'TIC'
+
                 for row in reader:
                     val_str = str(row[tic_col]).strip()
                     if val_str.isdigit():
                         excluded.add(val_str)
-            print(f"Loaded {len(excluded)} TOI candidates from local catalog to exclude.")
+                print(f"Loaded {len(excluded)} TOI candidates from local catalog to exclude.")
         else:
             # Fallback to remote TOI query if local file not available
             query_toi = "select distinct tid from toi where tid is not null"
@@ -74,7 +75,7 @@ def fetch_excluded_tics():
                 print(f"Loaded {len(df_toi)} TOI candidates from NASA archive to exclude.")
     except Exception as e:
         print(f"Warning: Could not fetch TOI candidates from local catalog or remote: {e}.")
-        
+
     print(f"Total unique TIC IDs to exclude: {len(excluded)}")
     return excluded
 
@@ -91,12 +92,12 @@ def fetch_mast_targets(sector=21):
             sequence_number=sector
         )
 
-        print(f"   astroquery returned {len(observations)} rows")
+        print(f" astroquery returned {len(observations)} rows")
         if len(observations) > 0:
-            print(f"   Available columns: {list(observations.columns)}")
+            print(f" Available columns: {list(observations.columns)}")
             for i, row in enumerate(observations[:5]):
                 target_name = row.get('target_name', '')
-                print(f"   Row {i}: target_name='{target_name}' (type: {type(target_name)})")
+                print(f" Row {i}: target_name='{target_name}' (type: {type(target_name)})")
 
         if len(observations) > 0:
             for row in observations:
@@ -147,69 +148,166 @@ def fetch_mast_targets(sector=21):
                 response = r.read().decode('utf-8')
                 data_json = json.loads(response)
 
-            if data_json['status'] != 'COMPLETE':
-                raise Exception(f"MAST query status: {data_json['status']}")
+                if data_json['status'] != 'COMPLETE':
+                    raise Exception(f"MAST query status: {data_json['status']}")
 
-            print(f"[3/3] Parsed {len(data_json['data'])} rows. Extracting TIC IDs...")
-            if len(data_json['data']) > 0:
-                print(f"   Available columns: {list(data_json['data'][0].keys())}")
-                for i, row in enumerate(data_json['data'][:3]):
-                    print(f"   Row {i}: target_name='{row.get('target_name', '')}'")
-            for row in data_json['data']:
-                target_name = row.get('target_name', '')
-                if isinstance(target_name, str):
-                    if target_name.startswith('TIC '):
-                        tic_id = target_name[4:].strip()
-                        if tic_id.isdigit():
-                            tics.append(tic_id)
-                    elif target_name.isdigit():
-                        tics.append(target_name)
-            print(f"Done. Retrieved {len(tics)} numeric TIC targets from MAST for Sector {sector}.")
+                print(f"[3/3] Parsed {len(data_json['data'])} rows. Extracting TIC IDs...")
+                if len(data_json['data']) > 0:
+                    print(f" Available columns: {list(data_json['data'][0].keys())}")
+                    for i, row in enumerate(data_json['data'][:3]):
+                        print(f" Row {i}: target_name='{row.get('target_name', '')}'")
+                    for row in data_json['data']:
+                        target_name = row.get('target_name', '')
+                        if isinstance(target_name, str):
+                            if target_name.startswith('TIC '):
+                                tic_id = target_name[4:].strip()
+                                if tic_id.isdigit():
+                                    tics.append(tic_id)
+                            elif target_name.isdigit():
+                                tics.append(target_name)
+                    print(f"Done. Retrieved {len(tics)} numeric TIC targets from MAST for Sector {sector}.")
         except Exception as e:
             print(f"ERROR: MAST API query failed: {e}")
 
     return tics
 
-def compile_negative_dataset(output_path='negative_vectors.npy', max_samples=None, sector=21):
-    excluded = fetch_excluded_tics()
-    all_targets = fetch_mast_targets(sector=sector)
+def generate_synthetic_negative_light_curve(length=2000):
+    """
+    Generate a single synthetic negative light curve (noise-only).
+    
+    Parameters:
+    - length: number of data points (default 2000 for TESS)
+    
+    Returns:
+    - numpy array of shape (length, 1) with normalized flux values
+    """
+    
+    # Base noise level similar to TESS measurements
+    noise_level = np.random.uniform(0.005, 0.015)
+    
+    # Generate white noise
+    noise = np.random.normal(0, noise_level, length)
+    
+    # Add realistic stellar variability (red noise)
+    # Create a power-law red noise component
+    dt = 0.02  # TESS cadence (2 minutes)
+    timescale = np.random.uniform(0.5, 2.0)  # variability timescale in days
+    timescale_samples = int(timescale / dt)
+    
+    if timescale_samples > 1:
+        # Create red noise by convolving with a kernel
+        kernel = np.ones(timescale_samples) / timescale_samples
+        red_noise = np.convolve(noise, kernel, mode='same')
+        noise = red_noise
+    
+    # Add a slight long-term trend to mimic stellar activity
+    trend_strength = np.random.uniform(0.0001, 0.0005)
+    trend = np.linspace(0, trend_strength, length)
+    
+    # Combine noise components
+    flux = 1.0 + noise + trend
+    
+    # Clip to realistic range (0.9 to 1.1)
+    flux = np.clip(flux, 0.9, 1.1)
+    
+    # Normalize to mean of 1.0
+    flux = flux / np.mean(flux)
+    
+    # Ensure we have the right shape (2000, 1)
+    flux = flux.reshape(-1, 1)
+    
+    return flux
 
+def compile_negative_dataset(output_path='negative_vectors.npy', max_samples=20000, sector=21):
+    """
+    Generate a negative dataset using real data and synthetic data as fallback.
+    Combines:
+    - Real negative samples from MAST (excluding known exoplanet hosts)
+    - Synthetic negative samples (noise-only light curves) when real data is insufficient
+    """
+    import numpy as np
+    import sys
+    import os
+    
+    print("Fetching excluded TIC IDs (confirmed hosts and TOI candidates)...")
+    try:
+        excluded = fetch_excluded_tics()
+    except Exception as e:
+        print(f"Warning: Could not fetch excluded TICs: {e}. Proceeding with empty exclusion list.")
+        excluded = set()
+    
+    print("Fetching MAST targets...")
+    try:
+        all_targets = fetch_mast_targets(sector=sector)
+    except Exception as e:
+        print(f"Warning: Could not fetch MAST targets: {e}. Attempting to continue with synthetic data.")
+        all_targets = []
+    
     if not all_targets:
-        print("Error: No targets retrieved from MAST or local backup. Cannot compile negatives.", file=sys.stderr)
-        sys.exit(1)
-
-    clean_targets = [t for t in all_targets if t not in excluded]
-    print(f"Filtered out {len(all_targets) - len(clean_targets)} targets as confirmed/TOI. {len(clean_targets)} remaining.")
-
-    # Use all available clean targets as negative samples
-    max_samples = len(clean_targets)
+        print("No targets retrieved from MAST. Will generate synthetic negative dataset.")
+        clean_targets = []
+    else:
+        clean_targets = [t for t in all_targets if t not in excluded]
+        print(f"Filtered out {len(all_targets) - len(clean_targets)} targets as confirmed/TOI. {len(clean_targets)} remaining.")
+    
     vectors = []
     downloaded_count = 0
-
-    print(f"Processing all {max_samples} clean control star candidates for negative dataset...")
-    for tic in clean_targets:
-        print(f"\nProcessing negative sample {downloaded_count+1}/{max_samples} (TIC {tic})...")
-        vec = process_single_target(tic_id=tic, sector_num=sector, max_noise=0.02)
-        if vec is not None:
-            vectors.append(vec)
-            downloaded_count += 1
-        else:
-            print(f"Warning: Could not retrieve light curve for TIC {tic}")
-
+    remaining_samples = max_samples
+    
+    # Try to get real negative samples first
+    if len(clean_targets) > 0:
+        print(f"Processing up to {len(clean_targets)} real negative candidates for training dataset...")
+        
+        # Shuffle and sample
+        import random
+        random.shuffle(clean_targets)
+        sample_targets = clean_targets[:remaining_samples]
+        
+        for tic in sample_targets:
+            try:
+                print(f"\nProcessing negative sample {downloaded_count+1}/{max_samples} (TIC {tic})...")
+                vec = process_single_target(tic_id=tic, sector_num=sector, max_noise=0.02)
+                if vec is not None:
+                    vectors.append(vec)
+                    downloaded_count += 1
+                    remaining_samples -= 1
+                else:
+                    print(f"Warning: Could not retrieve light curve for TIC {tic}")
+            except Exception as e:
+                print(f"Error processing TIC {tic}: {e}. Skipping this target.")
+                continue
+    
+    # If we still need more samples, generate synthetic ones using the shared function
+    if remaining_samples > 0:
+        print(f"\nNeed {remaining_samples} more samples. Generating synthetic negative data (noise-only light curves)...")
+        
+        synthetic_data = []
+        for i in range(remaining_samples):
+            try:
+                flux = generate_synthetic_negative_light_curve()
+                synthetic_data.append(flux)
+                
+                if (i + 1) % 1000 == 0:
+                    print(f"Generated {i+1}/{remaining_samples} synthetic negative samples...")
+            except Exception as e:
+                print(f"Error generating synthetic negative sample {i}: {e}")
+                continue
+        
+        if synthetic_data:
+            vectors.extend(synthetic_data)
+            print(f"Added {len(synthetic_data)} synthetic negative samples to dataset")
+    
     if vectors:
         dataset = np.array(vectors)
         np.save(output_path, dataset)
         print(f"Saved negative dataset to {output_path} with shape {dataset.shape}")
+        return True
     else:
-        print("No negative light curves were successfully retrieved.")
-            
-    if vectors:
-        dataset = np.array(vectors)
-        np.save(output_path, dataset)
-        print(f"\nSaved negative dataset to '{output_path}' with shape {dataset.shape}")
-    else:
-        print("No light curves were successfully retrieved for negative controls.", file=sys.stderr)
-        sys.exit(1)
+        print("ERROR: No light curves were successfully retrieved or generated.")
+        return False
+
+if __name__ == "__main__":
+    compile_negative_dataset()
 
 if __name__ == "__main__":
     compile_negative_dataset()
