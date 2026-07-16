@@ -19,7 +19,7 @@ import numpy as np
 import batman #oooh yeah I feel like a superhero
 import matplotlib.pyplot as plt
 from scipy import ndimage
-import random #huh
+import random #ts pretty random innit
 
 
 def generate_synthetic_transit(params, t, limb_dark="quadratic"):
