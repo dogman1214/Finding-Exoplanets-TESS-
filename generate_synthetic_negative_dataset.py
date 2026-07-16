@@ -1,8 +1,6 @@
 
 
 import numpy as np
-import random
-import sys
 
 def generate_synthetic_negative_light_curve(length=2000):
     
@@ -60,8 +58,8 @@ def generate_synthetic_negative_dataset(n_samples=20000, output_path='synthetic_
         print(f"Saved to {output_path} with shape {dataset_array.shape}")
         return dataset_array
     else:
-        print("No synthetic negative samples were generated.")
-        return None
+        print("oopsy daisy, no synthetic negative samples were generated.")
+        returnNone
 
 if __name__ == "__main__":
     # Generate 20,000 synthetic negative samples

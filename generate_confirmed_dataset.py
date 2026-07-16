@@ -146,7 +146,7 @@ def compile_confirmed_dataset(csv_path='toi-catalog_2026-06-23.csv', output_path
             print("Checkpoint deleted (generation complete).")
     else:
         print("No light curves were successfully retrieved.")
-                
+
 
 
 
