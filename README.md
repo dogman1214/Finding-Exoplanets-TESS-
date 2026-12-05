@@ -181,7 +181,6 @@ TESS-project/
 │── README.md
 ```
 
-This helps reviewers navigate your repo quickly.
 
 ---
 
