@@ -9,7 +9,8 @@ def run_bls_search(time, flux, min_period=0.4, max_period=None):
     if max_period is None:
         max_period = max(min_period + 0.5, min(20.0, baseline * 0.75))
 
-    bls = BoxLeastSquares(time, flux)
+    dy = np.full_like(flux, max(float(median_abs_deviation(flux, scale="normal")), 1e-5))
+    bls = BoxLeastSquares(time, flux, dy=dy)
     # Frequency/period grid dense enough not to miss short transits
     n_periods = min(5000, max(1200, int(baseline * 150)))
     periods = np.linspace(min_period, max_period, n_periods)
