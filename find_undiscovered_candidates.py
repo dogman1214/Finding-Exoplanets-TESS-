@@ -1,242 +1,342 @@
+"""Screen faint TESS stars with BLS -> Dual-View CNN -> TLS -> TRICERATOPS vetting."""
 
-
-import os
 import csv
-import urllib.request
-import urllib.parse
-import pandas as pd
-import numpy as np
-import tensorflow as tf
-from astropy.timeseries import BoxLeastSquares
-import matplotlib.pyplot as plt
 import io
+import os
 import sys
+import urllib.parse
+import urllib.request
 
-from pipeline import process_single_target
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import tensorflow as tf
+from astroquery.mast import Catalogs, Observations
+from astroquery.vizier import Vizier
 
-def fetch_known_systems():
-    print("Fetching known planet hosts and TOI candidates from NASA Exoplanet Archive...")
+from build_vetting_dataset import metrics_to_vector
+from pipeline import build_folded_views, clean_and_detrend, fetch_lightcurve
+from vetting import (
+    check_centroid_shift,
+    compute_vetting_metrics,
+    passes_hard_vetting,
+    run_bls_search,
+    run_tls_refinement,
+    run_triceratops_vetting,
+)
+
+
+def fetch_known_systems(exclude_ebs=True):
+    """Grab confirmed hosts, TOIs, and optionally known TESS EBs so we don't re-flag known stuff."""
+    print("Fetching known systems to skip...")
     excluded = set()
-    
-    try:
-        query_ps = "select distinct tic_id from ps where tic_id is not null"
-        url_ps = f"https://exoplanetarchive.ipac.caltech.edu/TAP/sync?query={urllib.parse.quote(query_ps)}&format=csv"
-        req = urllib.request.Request(url_ps, headers={'User-Agent': 'Mozilla/5.0'})
-        with urllib.request.urlopen(req) as r:
-            df_ps = pd.read_csv(io.StringIO(r.read().decode('utf-8')))
-            for val in df_ps['tic_id'].dropna().unique():
-                val_str = str(val).split('.')[0].strip()
-                if val_str.isdigit():
-                    excluded.add(val_str)
-        print(f"Loaded {len(df_ps)} confirmed hosts to exclude.")
-    except Exception as e:
-        print(f"Warning: Could not fetch confirmed hosts: {e}")
-        
-    try:
-        query_toi = "select distinct tid from toi where tid is not null"
-        url_toi = f"https://exoplanetarchive.ipac.caltech.edu/TAP/sync?query={urllib.parse.quote(query_toi)}&format=csv"
-        req = urllib.request.Request(url_toi, headers={'User-Agent': 'Mozilla/5.0'})
-        with urllib.request.urlopen(req) as r:
-            df_toi = pd.read_csv(io.StringIO(r.read().decode('utf-8')))
-            for val in df_toi['tid'].dropna().unique():
-                val_str = str(val).split('.')[0].strip()
-                if val_str.isdigit():
-                    excluded.add(val_str)
-        print(f"Loaded {len(df_toi)} TOI candidates to exclude.")
-    except Exception as e:
-        print(f"Warning: Could not fetch TOI candidates: {e}")
-        
-    print(f"Total unique known TIC IDs to exclude: {len(excluded)}")
+
+    for label, col, q in [
+        ("pscomppars", "tic_id", "select tic_id from pscomppars where tic_id is not null"),
+        ("toi", "tid", "select distinct tid from toi where tid is not null"),
+    ]:
+        try:
+            url = f"https://exoplanetarchive.ipac.caltech.edu/TAP/sync?query={urllib.parse.quote(q)}&format=csv"
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=60) as r:
+                df = pd.read_csv(io.StringIO(r.read().decode("utf-8")))
+                for val in df[col].dropna().unique():
+                    s = str(val).replace("TIC", "").split(".")[0].strip()
+                    if s.isdigit():
+                        excluded.add(s)
+            print(f"  {label}: {len(df)} rows")
+        except Exception as e:
+            print(f"  Warning: {label} query failed: {e}")
+
+    if exclude_ebs:
+        try:
+            v = Vizier(columns=["TIC"], row_limit=5000)
+            tables = v.get_catalogs("J/ApJS/258/16")
+            if tables:
+                for val in tables[0]["TIC"]:
+                    s = str(val).split(".")[0].strip()
+                    if s.isdigit():
+                        excluded.add(s)
+                print(f"  Prsa+22 EBs added to skip list")
+        except Exception as e:
+            print(f"  Warning: EB catalog fetch failed: {e}")
+
+    print(f"Total excluded TICs: {len(excluded)}")
     return excluded
 
+
 def fetch_mast_sector_targets(sector=21):
-    tics = []
-    
-    print(f"[1/4] Building MAST sync TAP query for Sector {sector}...")
-    query = (
-        f"SELECT DISTINCT target_name "
-        f"FROM dbo.caomobservation "
-        f"JOIN ivoa.obscore ON dbo.caomobservation.observationID = ivoa.obscore.obs_id "
-        f"WHERE obs_collection = 'TESS' "
-        f"AND dataproduct_type = 'timeseries' "
-        f"AND sequenceNumber = {sector}"
+    print(f"Querying MAST for TESS Sector {sector}...")
+    obs = Observations.query_criteria(
+        obs_collection="TESS",
+        dataproduct_type="timeseries",
+        sequence_number=sector,
     )
-    params = urllib.parse.urlencode({
-        'REQUEST': 'doQuery',
-        'LANG': 'ADQL',
-        'QUERY': query,
-        'FORMAT': 'csv'
-    })
-    url = f"https://mast.stsci.edu/vo-tap/api/v0.1/caom/sync?{params}"
-    
-    print(f"[2/4] Sending HTTP request to MAST (no timeout — may take a while)...")
-    try:
-        req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
-        with urllib.request.urlopen(req) as r:
-            print(f"[3/4] Response received! Reading and parsing CSV data...")
-            raw = r.read().decode('utf-8')
-            df = pd.read_csv(io.StringIO(raw))
-            
-        print(f"[4/4] Parsed {len(df)} rows. Extracting TIC IDs...")
-        for val in df['target_name'].dropna().unique():
-            val_str = str(val).strip()
-            if val_str.startswith('TIC '):
-                val_str = val_str[4:]
-            if val_str.isdigit():
-                tics.append(val_str)
-        print(f"Done. Retrieved {len(tics)} numeric TIC targets from MAST for Sector {sector}.")
-    except Exception as e:
-        print(f"ERROR: MAST sync TAP query failed: {e}")
-        
+    tics = []
+    seen = set()
+    for row in obs:
+        name = str(row["target_name"]).strip()
+        if name.startswith("TIC "):
+            name = name[4:].strip()
+        if name.isdigit() and name not in seen:
+            seen.add(name)
+            tics.append(name)
+    print(f"Found {len(tics)} unique TICs in Sector {sector}")
     return tics
 
 
-def run_bls_validation(time, flux, period_range=(0.5, 20.0)):
-    bls = BoxLeastSquares(time, flux)
-    periods = np.linspace(period_range[0], period_range[1], 1000)
-    result = bls.power(periods, 0.05, 0.3)
-    
-    max_idx = np.argmax(result.power)
-    best_period = float(result.period[max_idx])
-    best_depth = float(result.depth[max_idx])
-    best_duration = float(result.duration[max_idx])
-    best_power = float(result.power[max_idx])
-    best_transit_time = float(result.transit_time[max_idx])
-    
-    return {
-        'period': best_period,
-        'depth': best_depth,
-        'duration': best_duration,
-        'power': best_power,
-        'transit_time': best_transit_time,
-        'bls_model': bls,
-        'bls_result': result
-    }
+def filter_faint_stars(tics, min_tmag=12.5, max_tmag=16.5, batch_size=300, max_to_check=3000):
+    """Filter TIC list to higher-magnitude (fainter) stars under-vetted by standard pipelines."""
+    faint = []
+    subset = tics[:max_to_check]
+    print(f"Filtering {len(subset)} targets for Tmag in [{min_tmag}, {max_tmag}]...")
 
-def screen_candidates(sector=21, max_candidates=50, prediction_threshold=0.7):
-    model_path = 'exoplanet_cnn_real.h5'
-    if not os.path.exists(model_path):
-        print(f"Warning: Real model '{model_path}' not found. Falling back to synthetic model 'exoplanet_cnn_model.h5'.")
-        model_path = 'exoplanet_cnn_model.h5'
-        if not os.path.exists(model_path):
-            print("Error: No trained CNN model found. Please run cnn_model.py first.", file=sys.stderr)
-            sys.exit(1)
-            
-    print(f"Loading trained CNN model from '{model_path}'...")
-    model = tf.keras.models.load_model(model_path)
-    
-    excluded = fetch_known_systems()
-    
-    all_targets = fetch_mast_sector_targets(sector=sector)
-    if not all_targets:
-        print("Error: No target stars retrieved from MAST or local backup.", file=sys.stderr)
-        sys.exit(1)
-        
-    uncovered_targets = [t for t in all_targets if t not in excluded]
-    print(f"Filtered out {len(all_targets) - len(uncovered_targets)} targets already covered by NASA.")
-    print(f"{len(uncovered_targets)} unanalyzed targets remaining.")
-    
-    with open('candidate_stars.csv', 'w', newline='') as f:
-        writer = csv.writer(f)
-        writer.writerow(['tic', 'sector'])
-        for tic in uncovered_targets:
-            writer.writerow([tic, sector])
-    print(f"Saved {len(uncovered_targets)} unanalyzed targets to 'candidate_stars.csv'.")
-    
-    results = []
-    screened_count = 0
-    candidate_count = 0
-    
-    print(f"\nScreening up to {max_candidates} targets with CNN...")
-    for tic in uncovered_targets:
-        if screened_count >= max_candidates:
-            break
-            
-        print(f"\n--- Screening target {screened_count+1}/{max_candidates} (TIC {tic}) ---")
-        flux = process_single_target(tic_id=tic, sector_num=sector, max_noise=0.02)
-        screened_count += 1
-        
-        if flux is None:
-            print("Skipping target (failed download or too noisy).")
+    for i in range(0, len(subset), batch_size):
+        batch = subset[i : i + batch_size]
+        try:
+            cat = Catalogs.query_criteria(catalog="Tic", ID=batch)
+            for row in cat:
+                tmag = row["Tmag"]
+                if tmag is None or np.ma.is_masked(tmag) or not np.isfinite(tmag):
+                    continue
+                tval = float(tmag)
+                if min_tmag <= tval <= max_tmag:
+                    faint.append((str(row["ID"]).strip(), tval))
+        except Exception as e:
+            print(f"TIC batch query error ({i}): {e}")
             continue
-            
-        X_input = flux.reshape(1, -1, 1)
-        prediction = float(model.predict(X_input, verbose=0)[0][0])
-        print(f"CNN Exoplanet Confidence Score: {prediction:.4f}")
-        
-        if prediction >= prediction_threshold:
-            print(f"🔥 CNN Candidate Detected (Confidence {prediction:.4f} >= {prediction_threshold})!")
-            candidate_count += 1
-            
-            time = np.linspace(0, len(flux) * 0.020833, len(flux))
-            
-            print("Running Box Least Squares (BLS) period analysis...")
-            bls_res = run_bls_validation(time, flux)
-            print(f"BLS Best Period: {bls_res['period']:.4f} days, Depth: {bls_res['depth']:.5f}, Power: {bls_res['power']:.2f}")
-            
-            results.append({
-                'tic': tic,
-                'sector': sector,
-                'cnn_confidence': prediction,
-                'bls_period': bls_res['period'],
-                'bls_depth': bls_res['depth'],
-                'bls_duration': bls_res['duration'],
-                'bls_power': bls_res['power'],
-                'bls_transit_time': bls_res['transit_time'],
-                'flux': flux,
-                'time': time,
-                'bls_info': bls_res
+
+    print(f"Matched {len(faint)} faint targets")
+    return faint
+
+
+def save_vetting_plot(tic, sector, tmag, time, detrended, period, t0, duration, cnn_score, metrics, tls_res=None, tric_res=None):
+    fig, axes = plt.subplots(1, 2, figsize=(13, 4))
+
+    phase = ((time - t0) / period + 0.5) % 1.0 - 0.5
+    cycle = np.floor((time - t0) / period + 0.5)
+
+    # Left: full phase fold (shows secondary eclipses / out-of-transit waves)
+    axes[0].scatter(phase, detrended, s=2, alpha=0.35, color="slategray")
+    bins_g = np.linspace(-0.5, 0.5, 101)
+    med_g = [np.median(detrended[(phase >= a) & (phase < b)]) if np.any((phase >= a) & (phase < b)) else np.nan for a, b in zip(bins_g[:-1], bins_g[1:])]
+    axes[0].plot(0.5 * (bins_g[1:] + bins_g[:-1]), med_g, color="crimson", lw=1.8)
+    axes[0].set_title(f"Global Fold (P={period:.4f}d)")
+    axes[0].set_xlabel("Orbital Phase")
+    axes[0].set_ylabel("Detrended Flux")
+    axes[0].grid(alpha=0.3)
+
+    # Right: local zoom split by odd vs even transits
+    win = np.clip(2.5 * duration / period, 0.02, 0.2)
+    odd_m = (np.abs(phase) <= win) & ((cycle % 2) == 1)
+    even_m = (np.abs(phase) <= win) & ((cycle % 2) == 0)
+    axes[1].scatter(phase[odd_m] * period * 24.0, detrended[odd_m], s=8, alpha=0.55, color="royalblue", label="Odd transits")
+    axes[1].scatter(phase[even_m] * period * 24.0, detrended[even_m], s=8, alpha=0.55, color="darkorange", label="Even transits")
+    axes[1].set_title("Local Transit Zoom (Odd vs Even)")
+    axes[1].set_xlabel("Time from Mid-Transit [hours]")
+    axes[1].legend(fontsize=8)
+    axes[1].grid(alpha=0.3)
+
+    tmag_s = f"Tmag={tmag:.2f}" if tmag is not None else "Tmag=?"
+    extra = ""
+    if tls_res:
+        extra += f" | TLS_SDE={tls_res['sde']:.1f}"
+    if tric_res:
+        extra += f" | FPP={tric_res['FPP']:.4f}"
+    fig.suptitle(f"TIC {tic} (S{sector}, {tmag_s}) | CNN={cnn_score:.3f} | OE={metrics['odd_even_sigma']:.2f}sig{extra}")
+    plt.tight_layout()
+    out = f"undiscovered_candidate_TIC_{tic}.png"
+    plt.savefig(out, dpi=140)
+    plt.close()
+    print(f"Saved diagnostic plot -> {out}")
+
+
+def _tag_phenomenon(reason):
+    if reason in ("odd_even_mismatch", "secondary_eclipse", "companion_too_large"):
+        return "eb_candidate"
+    if reason == "rotation_spot_harmonic":
+        return "rotational_variable"
+    if reason == "neb_offset":
+        return "neb_offset"
+    return "other_anomaly"
+
+
+def screen_candidates(
+    sector=21,
+    max_candidates=50,
+    cnn_threshold=0.75,
+    min_tmag=13.5,
+    max_tmag=16.0,
+    prefer_tglc=True,
+    run_triceratops=True,
+):
+    model_path = "exoplanet_vetter.keras"
+    if not os.path.exists(model_path):
+        print(f"Error: {model_path} not found. Run cnn_model.py first.", file=sys.stderr)
+        sys.exit(1)
+
+    model = tf.keras.models.load_model(model_path)
+    excluded = fetch_known_systems(exclude_ebs=True)
+    all_targets = fetch_mast_sector_targets(sector=sector)
+    uncovered = [t for t in all_targets if t not in excluded]
+    print(f"{len(uncovered)} targets left after skipping known systems/TOIs/EBs")
+
+    faint_targets = filter_faint_stars(uncovered, min_tmag=min_tmag, max_tmag=max_tmag)
+    if not faint_targets:
+        faint_targets = [(t, None) for t in uncovered]
+
+    results = []
+    archived = []
+    checked = 0
+
+    for tic, tmag in faint_targets:
+        if checked >= max_candidates:
+            break
+        checked += 1
+
+        use_tglc = prefer_tglc and (tmag is None or tmag > 13.5)
+        lc, meta = fetch_lightcurve(tic, sector_num=sector, prefer_tglc=use_tglc, allow_tglc=use_tglc)
+        if lc is None:
+            continue
+        if tmag is None:
+            tmag = meta.get("tmag")
+
+        time, raw_norm, detrended = clean_and_detrend(lc, max_noise=0.05)
+        if time is None:
+            continue
+
+        # 1. BLS search
+        bls_res = run_bls_search(time, detrended)
+        if bls_res["snr"] < 5.0:
+            continue
+
+        # 2. Physical false-positive gates
+        metrics = compute_vetting_metrics(
+            time, raw_norm, detrended,
+            bls_res["period"], bls_res["t0"], bls_res["duration"],
+            bls_snr=bls_res["snr"], bls_sde=bls_res["sde"],
+            star_radius_rsun=meta.get("rad"), tmag=tmag,
+        )
+        ok, reason = passes_hard_vetting(metrics)
+        if not ok:
+            print(f"TIC {tic}: archived as {_tag_phenomenon(reason)} ({reason})")
+            archived.append({
+                "tic": tic,
+                "sector": sector,
+                "tmag": tmag,
+                "period": bls_res["period"],
+                "depth": metrics["depth"],
+                "bls_snr": metrics["transit_snr"],
+                "odd_even_sigma": metrics["odd_even_sigma"],
+                "secondary_snr": metrics["secondary_snr"],
+                "rot_period": metrics["rot_period"],
+                "cnn_score": None,
+                "rejection_reason": reason,
+                "phenomenon_tag": _tag_phenomenon(reason),
             })
-            
+            continue
+
+        # 3. Dual-view CNN vetting
+        views = build_folded_views(time, detrended, bls_res["period"], bls_res["t0"], bls_res["duration"])
+        model_inputs = {
+            "global_view": views["global_view"][np.newaxis, ..., np.newaxis],
+            "local_view": views["local_view"][np.newaxis, ..., np.newaxis],
+            "odd_even_view": np.stack([views["odd_view"], views["even_view"]], axis=-1)[np.newaxis, ...],
+            "scalars": metrics_to_vector(metrics)[np.newaxis, ...],
+        }
+        cnn_score = float(model.predict(model_inputs, verbose=0)[0][0])
+        print(f"TIC {tic} (Tmag={tmag}): BLS_SNR={bls_res['snr']:.1f}, P={bls_res['period']:.4f}d, CNN={cnn_score:.3f}")
+
+        if cnn_score < cnn_threshold:
+            archived.append({
+                "tic": tic,
+                "sector": sector,
+                "tmag": tmag,
+                "period": bls_res["period"],
+                "depth": metrics["depth"],
+                "bls_snr": metrics["transit_snr"],
+                "odd_even_sigma": metrics["odd_even_sigma"],
+                "secondary_snr": metrics["secondary_snr"],
+                "rot_period": metrics["rot_period"],
+                "cnn_score": cnn_score,
+                "rejection_reason": "below_cnn_threshold",
+                "phenomenon_tag": "low_cnn_anomaly",
+            })
+            continue
+
+        # 4. Pixel difference-image NEB check before expensive TLS/TRICERATOPS
+        centroid_res = check_centroid_shift(tic, sector, bls_res["period"], bls_res["t0"], bls_res["duration"])
+        if centroid_res and centroid_res.get("is_neb"):
+            print(f"TIC {tic}: rejected as Nearby Eclipsing Binary (diff_peak={centroid_res['diff_peak_offset_px']:.2f}px)")
+            archived.append({
+                "tic": tic,
+                "sector": sector,
+                "tmag": tmag,
+                "period": bls_res["period"],
+                "depth": metrics["depth"],
+                "bls_snr": metrics["transit_snr"],
+                "odd_even_sigma": metrics["odd_even_sigma"],
+                "secondary_snr": metrics["secondary_snr"],
+                "rot_period": metrics["rot_period"],
+                "cnn_score": cnn_score,
+                "rejection_reason": "neb_offset",
+                "phenomenon_tag": "neb_offset",
+            })
+            continue
+
+        # 5. TLS refinement + TRICERATOPS validation on finalists
+        tls_res = None
+        try:
+            tls_res = run_tls_refinement(time, detrended, bls_period=bls_res["period"], star_radius=meta.get("rad"))
+        except Exception as e:
+            print(f"  TLS warning on TIC {tic}: {e}")
+
+        tric_res = None
+        if run_triceratops:
+            try:
+                tric_res = run_triceratops_vetting(
+                    tic, [sector], time, detrended,
+                    bls_res["period"], bls_res["t0"], metrics["depth"],
+                )
+            except Exception as e:
+                print(f"  TRICERATOPS warning on TIC {tic}: {e}")
+
+        save_vetting_plot(tic, sector, tmag, time, detrended, bls_res["period"], bls_res["t0"], bls_res["duration"], cnn_score, metrics, tls_res, tric_res)
+
+        results.append({
+            "tic": tic,
+            "sector": sector,
+            "tmag": tmag,
+            "cnn_score": cnn_score,
+            "bls_period": bls_res["period"],
+            "bls_depth": metrics["depth"],
+            "bls_snr": metrics["transit_snr"],
+            "odd_even_sigma": metrics["odd_even_sigma"],
+            "secondary_snr": metrics["secondary_snr"],
+            "implied_rjup": metrics["implied_rjup"],
+            "tls_sde": tls_res["sde"] if tls_res else None,
+            "diff_peak_offset_px": centroid_res["diff_peak_offset_px"] if centroid_res else None,
+            "centroid_shift_sigma": centroid_res["shift_sigma"] if centroid_res else None,
+            "fpp": tric_res["FPP"] if tric_res else None,
+            "nfpp": tric_res["NFPP"] if tric_res else None,
+        })
+
+    if archived:
+        with open("archived_phenomena.csv", "w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=list(archived[0].keys()))
+            writer.writeheader()
+            writer.writerows(archived)
+        print(f"Archived {len(archived)} non-planet signals -> archived_phenomena.csv")
+
     if results:
-        with open('bls_results.csv', 'w', newline='') as f:
-            writer = csv.writer(f)
-            writer.writerow([
-                'tic', 'sector', 'cnn_confidence', 'bls_period', 'bls_depth', 
-                'bls_duration', 'bls_power', 'bls_transit_time'
-            ])
-            for r in results:
-                writer.writerow([
-                    r['tic'], r['sector'], r['cnn_confidence'], r['bls_period'], 
-                    r['bls_depth'], r['bls_duration'], r['bls_power'], r['bls_transit_time']
-                ])
-        print(f"\nScreening completed! Found {len(results)} new candidates.")
-        print("Results saved to 'bls_results.csv'.")
-        
-        top_candidates = sorted(results, key=lambda x: x['bls_power'], reverse=True)[:3]
-        for i, cand in enumerate(top_candidates):
-            plt.figure(figsize=(10, 4))
-            
-            t_fold = (cand['time'] - cand['bls_transit_time'] + 0.5 * cand['bls_period']) % cand['bls_period'] - 0.5 * cand['bls_period']
-            
-            plt.scatter(t_fold, cand['flux'], color='royalblue', s=3, alpha=0.5, label='Data')
-            
-            bin_size = 0.05
-            bins = np.arange(-0.5 * cand['bls_period'], 0.5 * cand['bls_period'], bin_size)
-            bin_centers = 0.5 * (bins[1:] + bins[:-1])
-            binned_flux = []
-            for b_start, b_end in zip(bins[:-1], bins[1:]):
-                mask = (t_fold >= b_start) & (t_fold < b_end)
-                if np.any(mask):
-                    binned_flux.append(np.mean(cand['flux'][mask]))
-                else:
-                    binned_flux.append(np.nan)
-                    
-            plt.plot(bin_centers, binned_flux, color='red', linewidth=2, label='Binned Average')
-            
-            plt.title(f"Folded Light Curve for Undiscovered Candidate TIC {cand['tic']} (P={cand['bls_period']:.4f}d)")
-            plt.xlabel("Phase [days]")
-            plt.ylabel("Normalized Flux")
-            plt.legend()
-            plt.grid(True, linestyle='--', alpha=0.5)
-            plt.tight_layout()
-            
-            plot_path = f"undiscovered_candidate_TIC_{cand['tic']}.png"
-            plt.savefig(plot_path)
-            plt.close()
-            print(f"Saved diagnostic folded plot as '{plot_path}'")
+        with open("vetted_candidates.csv", "w", newline="") as f:
+            writer = csv.DictWriter(f, fieldnames=list(results[0].keys()))
+            writer.writeheader()
+            writer.writerows(results)
+        print(f"\nSaved {len(results)} vetted candidates -> vetted_candidates.csv")
     else:
-        print("\nScreening completed. No candidates met the prediction threshold.")
-        
+        print("\nDone. No candidates cleared all vetting gates.")
+
+
 if __name__ == "__main__":
-    screen_candidates(sector=21, max_candidates=15)
+    print("Run screen_candidates(...) once exoplanet_vetter.keras is trained and validated.")

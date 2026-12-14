@@ -3,7 +3,7 @@ import tensorflow as tf
 from pipeline import process_single_target
 import matplotlib.pyplot as plt
 
-def load_model_and_predict(model_path='exoplanet_cnn_model.h5'):
+def load_model_and_predict(model_path="exoplanet_cnn_real.h5"):
     
     model = tf.keras.models.load_model(model_path)
     print(f"Loaded model from {model_path}")
@@ -31,7 +31,7 @@ def analyze_target_with_cnn(tic_id, sector_num, model):
         'light_curve': light_curve
     }
 
-def analyze_catalog_from_csv(csv_path, model_path='exoplanet_cnn_model.h5', output_csv='cnn_results.csv'):
+def analyze_catalog_from_csv(csv_path, model_path="exoplanet_cnn_real.h5", output_csv="cnn_results.csv", threshold=0.7):
     
     model = load_model_and_predict(model_path)
     
@@ -58,6 +58,8 @@ def analyze_catalog_from_csv(csv_path, model_path='exoplanet_cnn_model.h5', outp
         result = analyze_target_with_cnn(tic, sector, model)
         if result is not None:
             results.append(result)
+            if result["confidence"] >= threshold:
+                high_confidence_candidates.append(result)
             
     
     with open(output_csv, 'w', newline='', encoding='utf-8') as file:

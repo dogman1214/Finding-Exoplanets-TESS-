@@ -1,0 +1,295 @@
+import numpy as np
+from astropy.timeseries import BoxLeastSquares, LombScargle
+from scipy.stats import median_abs_deviation
+
+
+def run_bls_search(time, flux, min_period=0.4, max_period=None):
+    """Fast Box Least Squares search to grab the strongest periodic transit candidate."""
+    baseline = float(time.max() - time.min())
+    if max_period is None:
+        max_period = max(min_period + 0.5, min(20.0, baseline * 0.75))
+
+    bls = BoxLeastSquares(time, flux)
+    # Frequency/period grid dense enough not to miss short transits
+    n_periods = min(5000, max(1200, int(baseline * 150)))
+    periods = np.linspace(min_period, max_period, n_periods)
+    durations = np.linspace(0.03, min(0.28, min_period * 0.4), 10)
+
+    res = bls.power(periods, durations, objective="snr")
+    power = np.nan_to_num(res.power, nan=0.0)
+
+    best_idx = int(np.argmax(power))
+    med_p = float(np.median(power))
+    mad_p = float(median_abs_deviation(power, scale="normal"))
+    sde = (float(power[best_idx]) - med_p) / max(mad_p, 1e-6)
+
+    return {
+        "period": float(res.period[best_idx]),
+        "t0": float(res.transit_time[best_idx]),
+        "duration": float(res.duration[best_idx]),
+        "depth": float(res.depth[best_idx]),
+        "snr": float(power[best_idx]),
+        "sde": float(sde),
+    }
+
+
+def run_tls_refinement(time, flux, bls_period=None, star_radius=None, star_mass=None):
+    """Run Transit Least Squares (limb-darkened template) around BLS period or full range."""
+    from transitleastsquares import transitleastsquares
+
+    kwargs = {}
+    if star_radius is not None and 0.1 < star_radius < 20.0:
+        kwargs["R_star"] = star_radius
+    if star_mass is not None and 0.08 < star_mass < 5.0:
+        kwargs["M_star"] = star_mass
+
+    model = transitleastsquares(time, flux, verbose=False)
+    if bls_period is not None:
+        p_min = max(0.35, bls_period * 0.85)
+        p_max = min((time.max() - time.min()) * 0.85, bls_period * 1.15)
+        res = model.power(period_min=p_min, period_max=max(p_min + 0.1, p_max), show_progress_bar=False, **kwargs)
+    else:
+        res = model.power(period_min=0.4, period_max=(time.max() - time.min()) * 0.75, show_progress_bar=False, **kwargs)
+
+    return {
+        "period": float(res.period),
+        "t0": float(res.T0),
+        "duration": float(res.duration),
+        "depth": float(1.0 - res.depth) if res.depth < 1.0 else float(res.depth),
+        "sde": float(res.SDE),
+        "snr": float(res.snr),
+        "odd_even_mismatch": float(res.odd_even_mismatch) if np.isfinite(res.odd_even_mismatch) else 0.0,
+        "distinct_transits": int(res.distinct_transit_count),
+        "fap": float(res.FAP) if np.isfinite(res.FAP) else 1.0,
+    }
+
+
+def compute_vetting_metrics(
+    time,
+    raw_flux,
+    detrended_flux,
+    period,
+    t0,
+    duration,
+    bls_snr=0.0,
+    bls_sde=0.0,
+    star_radius_rsun=None,
+    tmag=None,
+):
+    """
+    Compute false-positive diagnostics that separate real planets from:
+      - Eclipsing binaries (odd-even depth mismatch, secondary eclipse, huge implied radius)
+      - Starspots / stellar rotation (Lomb-Scargle period match, out-of-transit wave amplitude)
+      - Single-point artifacts / gap glitches (in-transit coverage & transit count)
+    """
+    cycle = np.floor((time - t0) / period + 0.5)
+    phase = ((time - t0) / period + 0.5) % 1.0 - 0.5
+    half_dur_phase = np.clip(0.5 * duration / period, 0.003, 0.15)
+
+    in_transit = np.abs(phase) <= half_dur_phase
+    oot = (np.abs(phase) > max(2.0 * half_dur_phase, 0.06)) & (np.abs(phase) < 0.42)
+
+    oot_flux = detrended_flux[oot] if np.sum(oot) >= 15 else detrended_flux
+    oot_med = float(np.median(oot_flux))
+    oot_mad = max(float(median_abs_deviation(oot_flux, scale="normal")), 1e-5)
+
+    in_flux = detrended_flux[in_transit]
+    n_in_transit = int(len(in_flux))
+    depth = float(oot_med - np.median(in_flux)) if n_in_transit >= 3 else 0.0
+    transit_snr = float((depth / oot_mad) * np.sqrt(max(n_in_transit, 1)))
+
+    # How many distinct transits actually have >= 2 data points?
+    transit_cycles, cycle_counts = np.unique(cycle[in_transit], return_counts=True)
+    n_transits = int(np.sum(cycle_counts >= 2))
+
+    # 1. Odd-even depth difference in sigma (catches 2x period eclipsing binaries)
+    odd_pts = detrended_flux[in_transit & ((cycle % 2) == 1)]
+    even_pts = detrended_flux[in_transit & ((cycle % 2) == 0)]
+    if len(odd_pts) >= 2 and len(even_pts) >= 2:
+        d_odd = oot_med - float(np.median(odd_pts))
+        d_even = oot_med - float(np.median(even_pts))
+        se = oot_mad * np.sqrt(1.0 / len(odd_pts) + 1.0 / len(even_pts))
+        odd_even_sigma = float(abs(d_odd - d_even) / max(se, 1e-6))
+    else:
+        odd_even_sigma = 0.0
+
+    # 2. Secondary eclipse scan outside primary (catches EBs even on slightly eccentric orbits)
+    sec_centers = np.linspace(0.20, 0.80, 49) - 0.5  # wraps outside |phase| < 0.2? wait: 0.2..0.8 -> -0.3..0.3, we want |phase| >= 0.18
+    best_sec_snr = 0.0
+    best_sec_depth = 0.0
+    for c in np.concatenate([np.linspace(-0.5, -0.18, 25), np.linspace(0.18, 0.5, 25)]):
+        sec_mask = np.abs(phase - c) <= half_dur_phase
+        if np.sum(sec_mask) >= 3:
+            s_depth = oot_med - float(np.median(detrended_flux[sec_mask]))
+            s_snr = (s_depth / oot_mad) * np.sqrt(len(detrended_flux[sec_mask]))
+            if s_snr > best_sec_snr:
+                best_sec_snr = float(s_snr)
+                best_sec_depth = float(s_depth)
+
+    sec_to_prim_ratio = float(best_sec_depth / max(depth, 1e-5)) if depth > 0 else 0.0
+
+    # 3. Stellar rotation / starspot check on raw (undetrended) flux
+    ls = LombScargle(time, raw_flux)
+    min_f = 1.0 / max(2.0, (time.max() - time.min()) * 0.9)
+    max_f = 1.0 / 0.3
+    freq, ls_power = ls.autopower(minimum_frequency=min_f, maximum_frequency=max_f, samples_per_peak=5)
+    ls_best_idx = int(np.argmax(ls_power))
+    rot_period = float(1.0 / freq[ls_best_idx])
+    ls_max_power = float(ls_power[ls_best_idx])
+
+    # Check if candidate period sits right on top of P_rot, 0.5*P_rot, or 2*P_rot
+    harmonics = [rot_period, 0.5 * rot_period, 2.0 * rot_period]
+    rot_match = float(any(abs(period - h) / h < 0.05 for h in harmonics) and ls_max_power > 0.35)
+
+    # Also measure out-of-transit residual ripple relative to transit depth
+    oot_std = float(np.std(oot_flux)) if len(oot_flux) > 10 else oot_mad
+    oot_wave_ratio = float(oot_std / max(abs(depth), 1e-5))
+
+    # 4. Implied companion radius in Jupiter radii (1 Rsun ~ 9.73 Rjup)
+    if star_radius_rsun is not None and depth > 0:
+        implied_rjup = float(9.731 * star_radius_rsun * np.sqrt(depth))
+    else:
+        implied_rjup = -1.0
+
+    tmag_val = float(tmag) if tmag is not None else -1.0
+    dur_over_per = float(duration / max(period, 1e-4))
+
+    return {
+        "depth": depth,
+        "transit_snr": transit_snr,
+        "bls_snr": float(bls_snr),
+        "bls_sde": float(bls_sde),
+        "n_transits": n_transits,
+        "n_in_transit": n_in_transit,
+        "odd_even_sigma": odd_even_sigma,
+        "secondary_snr": best_sec_snr,
+        "sec_to_prim_ratio": sec_to_prim_ratio,
+        "rot_period": rot_period,
+        "ls_power": ls_max_power,
+        "rot_match": rot_match,
+        "oot_wave_ratio": oot_wave_ratio,
+        "implied_rjup": implied_rjup,
+        "dur_over_per": dur_over_per,
+        "tmag": tmag_val,
+    }
+
+
+def check_centroid_shift(tic_id, sector, period, t0, duration):
+    """
+    Pixel-level difference-image & centroid check against Nearby Eclipsing Binaries (NEBs).
+    Uses SPOC TPF when available, otherwise falls back to an 11x11 TESScut FFI cutout
+    (critical for faint Tmag > 13.5 stars).
+    """
+    import lightkurve as lk
+
+    try:
+        tpf = None
+        tpf_search = lk.search_targetpixelfile(f"TIC {tic_id}", sector=sector, author=("SPOC", "TESS-SPOC"))
+        if len(tpf_search) > 0:
+            tpf = tpf_search[0].download()
+        else:
+            cut_search = lk.search_tesscut(f"TIC {tic_id}", sector=sector)
+            if len(cut_search) > 0:
+                tpf = cut_search[0].download(cutout_size=11)
+
+        if tpf is None:
+            return None
+
+        time = np.asarray(tpf.time.value, dtype=np.float64)
+        flux_cube = np.asarray(tpf.flux.value, dtype=np.float64)
+        valid_frames = np.isfinite(time) & np.all(np.isfinite(flux_cube), axis=(1, 2))
+        time = time[valid_frames]
+        flux_cube = flux_cube[valid_frames]
+
+        phase = ((time - t0) / period + 0.5) % 1.0 - 0.5
+        half_dur = 0.5 * duration / period
+        in_tr = np.abs(phase) <= half_dur
+        oot = np.abs(phase) > max(2.0 * half_dur, 0.05)
+
+        if np.sum(in_tr) < 3 or np.sum(oot) < 20:
+            return None
+
+        # Difference image: out-of-transit minus in-transit (positive where light dropped)
+        oot_frame = np.nanmedian(flux_cube[oot], axis=0)
+        in_frame = np.nanmedian(flux_cube[in_tr], axis=0)
+        diff_img = np.clip(oot_frame - in_frame, 0.0, None)
+
+        ny, nx = diff_img.shape
+        cy_target, cx_target = (ny - 1) / 2.0, (nx - 1) / 2.0
+
+        # Where is the brightest drop in the difference image?
+        peak_y, peak_x = np.unravel_index(np.argmax(diff_img), diff_img.shape)
+        peak_offset_px = float(np.hypot(peak_x - cx_target, peak_y - cy_target))
+
+        # Flux-weighted centroid of positive difference signal inside 5x5 core
+        yy, xx = np.mgrid[0:ny, 0:nx]
+        diff_sum = float(np.sum(diff_img))
+        if diff_sum > 0:
+            diff_cx = float(np.sum(xx * diff_img) / diff_sum)
+            diff_cy = float(np.sum(yy * diff_img) / diff_sum)
+            diff_centroid_offset_px = float(np.hypot(diff_cx - cx_target, diff_cy - cy_target))
+        else:
+            diff_centroid_offset_px = 0.0
+
+        # Standard aperture centroid shift
+        col_c, row_c = tpf.estimate_centroids(method="moments")
+        cx = np.asarray(col_c.value, dtype=np.float64)[valid_frames]
+        cy = np.asarray(row_c.value, dtype=np.float64)[valid_frames]
+        c_ok = np.isfinite(cx) & np.isfinite(cy)
+        if np.sum(in_tr & c_ok) >= 3 and np.sum(oot & c_ok) >= 20:
+            dx = np.median(cx[in_tr & c_ok]) - np.median(cx[oot & c_ok])
+            dy = np.median(cy[in_tr & c_ok]) - np.median(cy[oot & c_ok])
+            shift_px = float(np.hypot(dx, dy))
+            se_x = median_abs_deviation(cx[oot & c_ok], scale="normal") * np.sqrt(1.0 / np.sum(in_tr & c_ok) + 1.0 / np.sum(oot & c_ok))
+            se_y = median_abs_deviation(cy[oot & c_ok], scale="normal") * np.sqrt(1.0 / np.sum(in_tr & c_ok) + 1.0 / np.sum(oot & c_ok))
+            shift_sigma = float(np.hypot(dx / max(se_x, 1e-6), dy / max(se_y, 1e-6)))
+        else:
+            shift_px, shift_sigma = 0.0, 0.0
+
+        is_neb = (peak_offset_px > 1.5) or (diff_centroid_offset_px > 1.35) or (shift_sigma > 3.5 and shift_px > 0.5)
+        return {
+            "shift_pixels": shift_px,
+            "shift_sigma": shift_sigma,
+            "diff_peak_offset_px": peak_offset_px,
+            "diff_centroid_offset_px": diff_centroid_offset_px,
+            "is_neb": bool(is_neb),
+        }
+    except Exception:
+        return None
+
+
+def run_triceratops_vetting(tic_id, sectors, time, flux, period, t0, transit_depth):
+    """Run TRICERATOPS Bayesian validation to get FPP and NFPP for RNAAS-grade vetting."""
+    import triceratops.triceratops as tr
+
+    phase = ((time - t0) / period + 0.5) % 1.0 - 0.5
+    mask = np.abs(phase) < 0.25
+    target = tr.target(ID=int(tic_id), sectors=list(sectors))
+    target.calc_probs(
+        time=phase[mask] * period,
+        flux_0=flux[mask],
+        sigma_0=float(median_abs_deviation(flux, scale="normal")),
+        P_orb=float(period),
+    )
+    return {
+        "FPP": float(target.FPP),
+        "NFPP": float(target.NFPP),
+        "probs": target.probs,
+    }
+
+
+def passes_hard_vetting(m):
+    """Basic physical sanity gates before trusting any CNN score."""
+    if m["n_transits"] < 2 or m["n_in_transit"] < 5:
+        return False, "too_few_transits"
+    if m["depth"] <= 0.0002 or m["transit_snr"] < 5.0:
+        return False, "low_snr"
+    if m["odd_even_sigma"] > 3.5:
+        return False, "odd_even_mismatch"
+    if m["secondary_snr"] > 4.0 and m["sec_to_prim_ratio"] > 0.25:
+        return False, "secondary_eclipse"
+    if m["rot_match"] > 0.5 and m["oot_wave_ratio"] > 0.4:
+        return False, "rotation_spot_harmonic"
+    if m["implied_rjup"] > 2.5:
+        return False, "companion_too_large"
+    return True, "ok"

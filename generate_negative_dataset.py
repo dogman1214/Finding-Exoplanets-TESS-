@@ -40,27 +40,21 @@ def fetch_excluded_tics():
         toi_path = 'toi-catalog_2026-06-23.csv'
         if os.path.exists(toi_path):
             with open(toi_path, mode='r', encoding='utf-8') as f:
-                reader = csv.DictReader(f)
-                # Skip header if it contains metadata
-                header = next(reader)
-                if 'TIC' not in header:
-                    # Look for TIC column in header
-                    tic_col = None
-                    for col in header:
-                        if 'TIC' in col or 'tic' in col:
-                            tic_col = col
-                            break
-                    if tic_col is None:
-                        print("Warning: Could not find TIC column in TOI catalog")
-                        return excluded
-                    else:
-                        tic_col = 'TIC'
-
-                for row in reader:
-                    val_str = str(row[tic_col]).strip()
-                    if val_str.isdigit():
-                        excluded.add(val_str)
-                print(f"Loaded {len(excluded)} TOI candidates from local catalog to exclude.")
+                lines = (line for line in f if not line.lstrip().startswith('#'))
+                reader = csv.DictReader(lines)
+                tic_col = None
+                for col in (reader.fieldnames or []):
+                    if 'tic' in col.lower():
+                        tic_col = col
+                        break
+                if tic_col is None:
+                    print("Warning: Could not find TIC column in TOI catalog")
+                else:
+                    for row in reader:
+                        val_str = str(row[tic_col]).strip()
+                        if val_str.isdigit():
+                            excluded.add(val_str)
+                    print(f"Loaded {len(excluded)} TOI candidates from local catalog to exclude.")
         else:
             # Fallback to remote TOI query if local file not available
             query_toi = "select distinct tid from toi where tid is not null"
@@ -210,13 +204,9 @@ def generate_synthetic_negative_light_curve(length=2000):
     # Clip to realistic range (0.9 to 1.1)
     flux = np.clip(flux, 0.9, 1.1)
     
-    # Normalize to mean of 1.0
-    flux = flux / np.mean(flux)
-    
-    # Ensure we have the right shape (2000, 1)
-    flux = flux.reshape(-1, 1)
-    
-    return flux
+    # Normalize to median 1.0 and keep 1D (2000,) to match pipeline.py
+    flux = flux / np.median(flux)
+    return flux.astype(np.float32)
 
 def compile_negative_dataset(output_path='negative_vectors.npy', max_samples=20000, sector=21, save_interval=100):
     """
@@ -249,7 +239,7 @@ def compile_negative_dataset(output_path='negative_vectors.npy', max_samples=200
         print("No cehckpoint found. Starting fresh.")
 
     def save_checkpoint():
-        np.save(output_path, np.array(vectors))
+        np.save(output_path, np.array(vectors, dtype=np.float32))
         with open(checkpoint_path, 'w') as f:
             json.dump({
                 'n_samples_target' : max_samples,
@@ -328,7 +318,7 @@ def compile_negative_dataset(output_path='negative_vectors.npy', max_samples=200
             print(f"Added {len(synthetic_data)} synthetic negative samples to dataset")
 
     if vectors:
-        dataset = np.array(vectors)
+        dataset = np.array(vectors, dtype=np.float32)
         np.save(output_path, dataset)
         print(f"Saved negative dataset to {output_path} with shape {dataset.shape}")
         if os.path.exists(checkpoint_path):

@@ -3,6 +3,7 @@ from scipy.signal import find_peaks
 from astropy.timeseries import BoxLeastSquares
 import matplotlib.pyplot as plt
 import csv
+from pipeline import process_single_target
 
 def run_box_least_squares(time, flux, period_range=(0.5, 20.0), min_duration=0.1, max_duration=0.5):
     
@@ -54,12 +55,10 @@ def analyze_cnn_candidates(cnn_results_csv='cnn_results.csv', targets_csv='targe
         sector = candidate['sector']
         confidence = candidate['confidence']
         
-        light_curve = process_single_target(tic, sector)
+        vec, time, light_curve = process_single_target(tic, sector, return_raw=True)
         
         if light_curve is None:
             continue
-        
-        time = np.linspace(0, len(light_curve)*0.020833, len(light_curve))
         
         candidates, result = run_box_least_squares(time, light_curve)
         
@@ -99,42 +98,6 @@ def analyze_cnn_candidates(cnn_results_csv='cnn_results.csv', targets_csv='targe
     print(f"Results saved to {output_csv}")
     
     return bls_results
-
-def process_single_target(tic_id, sector_num):
-    import lightkurve as lk
-    import numpy as np
-    from scipy.interpolate import interp1d
-    
-    try:
-        print(f"Connecting to NASA servers to fetch TIC {tic_id} (Sector {sector_num})...")
-        
-        search_query = lk.search_lightcurve(f"TIC {tic_id}", sector=sector_num, author="SPOC")
-        if len(search_query) == 0:
-            print(f"Warning: Target TIC {tic_id} not available in Sector {sector_num}.")
-            return None
-        
-        light_curve = search_query[0].download()
-        
-        cleaned_lc = light_curve.remove_nans().remove_outliers(sigma=5)
-        
-        flattened_lc = cleaned_lc.flatten(window_length=101)
-        
-        time_points = flattened_lc.time.value
-        flux_values = flattened_lc.flux.value
-        
-        uniform_time_grid = np.linspace(time_points.min(), time_points.max(), 2000)
-        interpolation_engine = interp1d(time_points, flux_values, kind="linear", fill_value="extrapolate")
-        standardized_flux = interpolation_engine(uniform_time_grid)
-        
-        min_val = np.min(standardized_flux)
-        max_val = np.max(standardized_flux)
-        normalized_flux = (standardized_flux - min_val) / (max_val - min_val)
-        
-        return normalized_flux
-        
-    except Exception as error_logs:
-        print(f"Pipeline crashed on target TIC {tic_id}: {error_logs}")
-        return None
 
 if __name__ == "__main__":
     import os

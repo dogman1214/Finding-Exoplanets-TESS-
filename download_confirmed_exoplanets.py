@@ -15,7 +15,7 @@ def download_confirmed_exoplanets(output_path='confirmed_exoplanets.csv'):
     print("Connecting to NASA Exoplanet Archive TAP service...")
     
     query = (
-        "select distinct tic_id, pl_name, pl_orbper, pl_rade, pl_bmasse, st_teff "
+        "select distinct tic_id, pl_name, pl_orbper, pl_rade, pl_bmasse, st_teff, disc_facility "
         "from ps "
         "where tic_id is not null and tran_flag = 1"
     )
@@ -45,6 +45,9 @@ def download_confirmed_exoplanets(output_path='confirmed_exoplanets.csv'):
         df = df[df['tic_id'].str.match(r'^\d+$', na=False)]
         
         df = df.drop_duplicates(subset=['pl_name'])
+        # Put TESS discoveries at the top so we don't waste time on Kepler-only targets
+        is_tess = df['disc_facility'].astype(str).str.contains('TESS', case=False, na=False)
+        df = pd.concat([df[is_tess], df[~is_tess]], ignore_index=True)
         
         df.to_csv(output_path, index=False)
         print(f"Saved {len(df)} unique confirmed transiting planets to '{output_path}'.")

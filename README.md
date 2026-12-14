@@ -1,209 +1,75 @@
-# **TESS Exoplanet Transit Detection Pipeline (1D CNN)**
+# Faint-Star TESS Exoplanet Vetting Pipeline
 
-A reproducible pipeline for detecting transiting exoplanets in TESS light curves using a 1D convolutional neural network trained on confirmed exoplanet hosts, BATMAN‑simulated transits, and non‑planet control stars. The system identifies new candidates by combining CNN predictions with Box Least Squares (BLS) validation, enabling automated screening of large TESS sectors.
-
-TESS produces millions of light curves per sector. Current algorithms like SPOC or QLP are optimized to find highly periodic, relatively bright, multiple-transit planet candidates orbiting solitary stars, essentially "ideal" transit cases. This pipeline extends the search into more challenging regimes, including faint targets, noisy photometry, and single‑transit events, enabling candidate detection in domains traditional algorithms often overlook.
+A Python + TensorFlow pipeline built to search for transiting exoplanet candidates around **faint TESS stars** ($13.5 < T_{\text{mag}} \le 16.0$)—a magnitude regime largely left unvetted by standard automated pipelines like SPOC and QLP due to photon noise, FFI pixel blending ($21''/\text{pixel}$), and high false-positive rates from nearby eclipsing binaries (NEBs).
 
 ---
 
-## **1. Pipeline Architecture**
+## Why This Pipeline Exists
 
-The pipeline operates in four sequential stages:
-
-1. **Data Acquisition**
-   Downloads confirmed transiting exoplanets from the NASA Exoplanet Archive (TAP).
-   **Output:** `confirmed_exoplanets.csv`
-
-2. **Dataset Construction**
-   - **Real positives:** `generate_confirmed_dataset.py` → `confirmed_positive_vectors.npy`
-   - **Synthetic positives:** `generate_synthetic_dataset.py` → `synthetic_positive_vectors.npy` (BATMAN simulations)
-   - **Negative controls:** `generate_negative_dataset.py` → `negative_vectors.npy` (exoplanet-free TESS targets)
-
-3. **Model Training**
-   Trains a 1D CNN with dropout, batch normalization, and class-balanced loss on combined datasets.
-   **Output:** `exoplanet_cnn_real.h5`
-
-4. **Candidate Screening**
-   Applies the CNN to new TESS sectors, filters known TICs, and validates top predictions with BLS periodogram analysis.
-   **Outputs:** `bls_results.csv`, `undiscovered_candidate_TIC_*.png`
+- **Magnitude gap:** Official SPOC 2-minute targets focus mostly on bright stars, and QLP's standard searches cut off around $T_{\text{mag}} = 13.5$. Fainter stars—especially cool K/M-dwarfs where Neptune-sized planets still produce 0.5%–2% transits—require deblended photometry and stricter false-positive vetting.
+- **Deblended photometry (`TGLC`):** Integrates TESS-Gaia Light Curve (`tglc`) PSF forward modeling using Gaia DR3 priors alongside standard `SPOC` / `TESS-SPOC` / `QLP` products via `lightkurve`.
+- **Dual-view CNN vetting instead of raw light curves:** Raw sector light curves bury short transits in stellar rotation and systematics. Following AstroNet-TESS / ExoMiner, candidate signals found by Box Least Squares (BLS) are phase-folded into **global**, **local**, and **odd/even** views plus physical diagnostic scalars before classification.
+- **Non-planet phenomena archive:** Triggers rejected by physical or pixel-level checks (eclipsing binaries, rotational/spot variables, nearby EBs, or unusual transients) are logged to `archived_phenomena.csv` instead of being discarded, making it straightforward to revisit them for variable-star or flare catalogs later.
 
 ---
 
-## **2. Environment Setup**
+## Pipeline Architecture
 
-Activate the Python environment:
+1. **Light Curve Extraction & Detrending (`pipeline.py`)**
+   - `fetch_lightcurve()`: Queries `SPOC`, `TESS-SPOC`, and `QLP` via `lightkurve`, or extracts Gaia-deblended PSF photometry (`cal_psf_flux`) via `tglc` for faint/crowded targets.
+   - `clean_and_detrend()`: Asymmetric sigma-clipping (`sigma_upper=4`, `sigma_lower=10` so deep transits aren't clipped) followed by `wotan` biweight detrending (`window_length=0.75` days) to strip slow starspot/rotation trends while keeping transit shapes intact.
+   - `build_folded_views()`: Phase-folds on `(period, t0)` to produce:
+     - `global_view` (201 bins across phase `[-0.5, +0.5]`) — catches secondary eclipses and out-of-transit waves.
+     - `local_view` (61 bins zoomed on `[-2.5*dur, +2.5*dur]`) — resolves U-shaped planetary transits vs. V-shaped grazing binaries.
+     - `odd_view` & `even_view` (2 × 61 bins) — exposes odd/even transit depth mismatches.
 
-```bash
+2. **Signal Search & Astrophysical Vetting (`vetting.py`)**
+   - **BLS + TLS:** Fast `BoxLeastSquares` period search (`run_bls_search()`), followed by limb-darkened `transitleastsquares` refinement (`run_tls_refinement()`) on finalists.
+   - **Odd-even depth test:** Computes depth difference in $\sigma$ between odd and even transits (`odd_even_sigma`).
+   - **Secondary eclipse scan:** Checks out-of-transit phases (`|phase| >= 0.18`) for secondary dips (`secondary_snr`, `sec_to_prim_ratio`).
+   - **Starspot / rotation harmonic check:** Runs `LombScargle` on the un-detrended light curve (`rot_match`, `oot_wave_ratio`) to catch rotational modulation masquerading as a transit.
+   - **Implied companion radius:** Estimates $R_p \approx R_* \sqrt{\delta}$ from TIC stellar radius to flag stellar-sized eclipsing companions.
+   - **Pixel-level difference imaging (`check_centroid_shift()`):** Uses SPOC TPFs or `11x11` `TESScut` FFI cutouts to compare out-of-transit vs. in-transit frames, flagging Nearby Eclipsing Binaries (NEBs) offset from the target star.
+   - **Bayesian validation (`run_triceratops_vetting()`):** Runs `triceratops` on finalists to estimate `FPP` and `NFPP`.
+
+3. **Leak-Free Dataset Builder (`build_vetting_dataset.py`)**
+   - Combines four real-TESS sources into `vetting_dataset.npz`:
+     - Confirmed transiting planets (`pscomppars`) and clean TOI candidates (`CP`/`KP`/`PC`).
+     - Real eclipsing binaries from Prša et al. (2022, VizieR `J/ApJS/258/16`) and TOI False Positives (`FP`) as hard negatives.
+     - Background faint-star BLS false-alarm triggers (after excluding known `pscomppars`, `toi`, and Prša+22 TICs).
+     - `batman` limb-darkened transits injected directly into real quiet faint TESS light curves (disjoint TIC pool) before `wotan` detrending.
+
+4. **Multi-Branch 1D CNN (`cnn_model.py`)**
+   - 4-input Keras model taking `global_view`, `local_view`, `odd_even_view` (2 channels), and 9 normalized diagnostic scalars.
+   - Splits strictly by unique `TIC ID` (`GroupShuffleSplit`, 70/15/15 train/val/test) so no star ever leaks across splits.
+   - Logs ROC-AUC, PR-AUC, confusion matrix, and per-source breakdown (`real_planet`, `real_toi_pc`, `injected_real_bg`, `real_eb`, `real_toi_fp`, `real_bg_bls`).
+
+5. **Candidate Screening & Archiving (`find_undiscovered_candidates.py`)**
+   - Skips known hosts, TOIs, and Prša+22 EBs, filters MAST sector targets by `Tmag` (default `13.5–16.0`), runs BLS -> physical gates -> Dual-View CNN -> pixel difference-image NEB check -> TLS -> TRICERATOPS.
+   - Saves passing candidates to `vetted_candidates.csv` + diagnostic folded plots (`undiscovered_candidate_TIC_<tic>.png`), and archives rejected triggers to `archived_phenomena.csv`.
+
+---
+
+## Setup & Usage
+
+Requires Python 3.11:
+
+```powershell
 tf_env\Scripts\activate
+pip install tensorflow==2.18.0 numpy==1.26.4 pandas scikit-learn scipy matplotlib astropy lightkurve astroquery batman-package transitleastsquares wotan triceratops
+pip install oauthlib importlib_resources
+pip install --no-deps tglc
 ```
 
-### **Dependencies**
-- `lightkurve` — TESS light curve retrieval and preprocessing
-- `tensorflow` — 1D CNN training
-- `astropy` — Box Least Squares (BLS) period search
-- `pyvo` — NASA Exoplanet Archive TAP queries
-- `batman-package` — synthetic transit light curve simulation
-- `numpy`, `pandas`, `matplotlib` — data handling and visualization
+Run stages in order:
 
-Install BATMAN:
+```powershell
+# 1. Build leak-free multi-view dataset (vetting_dataset.npz)
+tf_env\Scripts\python.exe build_vetting_dataset.py
 
-```bash
-pip install batman-package
-```
-
----
-
-## **3. Usage Guide**
-
-Execute the pipeline in sequential order:
-
-### **Step 1 — Download Confirmed Exoplanets**
-```bash
-tf_env\Scripts\python.exe download_confirmed_exoplanets.py
-```
-Downloads confirmed transiting planets from NASA Exoplanet Archive.
-**Output:** `confirmed_exoplanets.csv`
-
-### **Step 2 — Generate Training Datasets**
-```bash
-tf_env\Scripts\python.exe generate_confirmed_dataset.py
-tf_env\Scripts\python.exe generate_synthetic_dataset.py
-tf_env\Scripts\python.exe generate_negative_dataset.py
-```
-Generates training vectors:
-- `confirmed_positive_vectors.npy` — real confirmed exoplanet light curves
-- `synthetic_positive_vectors.npy` — BATMAN-simulated transits
-- `negative_vectors.npy` — exoplanet-free TESS targets
-
-### **Step 3 — Train the CNN**
-```bash
+# 2. Train & evaluate the multi-branch CNN (exoplanet_vetter.keras)
 tf_env\Scripts\python.exe cnn_model.py
+
+# 3. Screen a TESS sector for faint-star candidates (edit parameters or call screen_candidates)
+tf_env\Scripts\python.exe -c "from find_undiscovered_candidates import screen_candidates; screen_candidates(sector=21, max_candidates=50, min_tmag=13.5, max_tmag=16.0)"
 ```
-Trains a 1D CNN with class-weighted binary crossentropy.
-**Output:** `exoplanet_cnn_real.h5`
-
-### **Step 4 — Screen New TESS Sectors**
-```bash
-tf_env\Scripts\python.exe find_undiscovered_candidates.py
-```
-Applies model to Sector 21, filters known TICs, and runs BLS validation on CNN candidates.
-**Outputs:**
-- `bls_results.csv` — validated candidates with period, depth, SNR
-- `undiscovered_candidate_TIC_*.png` — phase-folded diagnostic plots
-
----
-
-## **4. Outputs**
-
-| Component | Description |
-|----------|-------------|
-| `exoplanet_cnn_real.h5` | Trained 1D CNN model (binary classifier) |
-| `bls_results.csv` | Validated candidates: TIC, period, depth, duration, BLS power |
-| `undiscovered_candidate_TIC_*.png` | Phase-folded light curves of top BLS candidates |
-| `confirmed_exoplanets.csv` | TAP-sourced confirmed transiting exoplanets |
-| `confirmed_positive_vectors.npy` | Normalized light curves from confirmed hosts |
-| `synthetic_positive_vectors.npy` | BATMAN-simulated transit light curves |
-| `negative_vectors.npy` | Light curves from exoplanet-free TESS targets |
-
----
-
-## **5. Methods / Technical Details**
-
-- **Model Architecture**
-  - 1D CNN with 3 convolutional blocks (16→32→64 filters), kernel sizes 7→5→3
-  - Each block: Conv1D → BatchNorm → MaxPooling1D → Dropout(0.5)
-  - Dense layers: 64-unit ReLU with L2 regularization and Dropout(0.5)
-  - Output: Sigmoid for binary classification
-  - Optimizer: Adam (lr=1e-4, weight_decay=1e-4)
-  - Loss: Binary crossentropy with dynamic class weighting
-
-- **Data Preprocessing**
-  - Light curves: normalized to unit mean, clipped to [0.9, 1.1]
-  - Interpolated to fixed length (2000 points) via linear interpolation
-  - Excluded targets with noise σ > 0.02
-  - Training data: 5,000 synthetic + 1,200 real positives + 1,500 negative controls
-
-- **Training Strategy**
-  - 50 epochs, batch size 64
-  - Early stopping: saves best model by validation precision
-  - Learning rate reduction: factor 0.5 on plateau (patience=5)
-
-- **Validation Methodology**
-  - Train/test split: 80/20, stratified by class
-  - Performance metrics: precision, recall, accuracy
-  - Training history logged to `training_history_real.png`
-
-- **Assumptions**
-  - Transits are periodic, symmetric, and detectable above noise
-  - TIC IDs in NASA archive are accurate and complete
-  - BLS can recover transits with depth ≥ 0.001 and duration ≤ 0.3 days
-
-- **Limitations**
-  - Model trained on Sector 21 data only; generalization to other sectors unverified
-  - BATMAN simulations assume circular, zero-inclination orbits
-  - Stellar variability modeled as red noise only — no flares or spots
-  - No correction for stellar limb darkening beyond quadratic limb-darkening law
-  - BLS validation uses fixed duration range (0.05–0.3 days)
-
----
-
-## **6. Reproducibility**
-
-- Random seed: `42` for train/test split in `cnn_model.py`
-- Hardware: NVIDIA RTX 4080 (GPU-accelerated training)
-- Software: Python 3.11, TensorFlow 2.12, BATMAN 2.4.8, astropy 5.3
-- Training time: TBD
-- Results are deterministic with fixed seeds and identical environment
-- All data generation and training scripts include explicit seeding
-
----
-
-## **7. Project Structure**
-
-```
-TESS-project/
-│── data/
-│   └── toi-catalog_2026-06-23.csv
-│── src/
-│   ├── download_confirmed_exoplanets.py
-│   ├── generate_confirmed_dataset.py
-│   ├── generate_synthetic_dataset.py
-│   ├── generate_negative_dataset.py
-│   ├── cnn_model.py
-│   ├── find_undiscovered_candidates.py
-│   └── pipeline.py
-│── models/
-│   └── exoplanet_cnn_real.h5
-│── results/
-│   ├── bls_results.csv
-│   └── undiscovered_candidate_TIC_*.png
-│── training_history_real.png
-│── README.md
-```
-
-
----
-
-## **8. Limitations & Future Work**
-
-- **Known weaknesses**:
-  - Model trained on Sector 21 only — performance on other sectors unverified
-  - Stellar activity modeled as red noise only — no flares, spots, or pulsations
-  - BLS validation uses fixed duration range (0.05–0.3 days)
-
-- **Planned improvements**:
-  - Train on multi-sector data to improve generalization
-  - Incorporate stellar metadata (Teff, radius, log g) as auxiliary inputs
-  - Add ensemble method comparing CNN with BLS-only detection
-
-- **Possible extensions**:
-  - Extend pipeline to K2 and JWST NIRSpec light curves
-  - Integrate with TESS EPO and NASA Exoplanet Archive alert systems
-  - Build public web interface for candidate submission and community review
-
-- **Intentionally omitted**:
-  - Transmission spectroscopy modeling
-  - Multi-planet transit fitting
-  - Real-time alerting system
-
----

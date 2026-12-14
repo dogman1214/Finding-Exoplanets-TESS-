@@ -26,11 +26,8 @@ def generate_synthetic_negative_light_curve(length=2000):
     
     flux = np.clip(flux, 0.9, 1.1)
     
-    flux = flux / np.mean(flux)
-    
-    flux = flux.reshape(-1, 1)
-    
-    return flux
+    flux = flux / np.median(flux)
+    return flux.astype(np.float32)
 
 def generate_synthetic_negative_dataset(n_samples=20000, output_path='synthetic_negative_vectors.npy'):
    
@@ -59,7 +56,7 @@ def generate_synthetic_negative_dataset(n_samples=20000, output_path='synthetic_
         return dataset_array
     else:
         print("oopsy daisy, no synthetic negative samples were generated.")
-        returnNone
+        return None
 
 if __name__ == "__main__":
     # Generate 20,000 synthetic negative samples
