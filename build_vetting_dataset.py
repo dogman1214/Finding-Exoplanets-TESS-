@@ -144,9 +144,10 @@ def fetch_eb_and_fp_ephemerides():
     except Exception as e:
         print(f"Warning: toi FP query failed: {e}")
 
-    # Prsa et al. (2022) TESS Eclipsing Binary catalog on VizieR
+    # Prsa et al. (2022) TESS Eclipsing Binary catalog on VizieR (CfA mirror avoids CDS 404s)
     try:
         v = Vizier(columns=["TIC", "Per", "BJD0"], row_limit=1500)
+        v.VIZIER_SERVER = "vizier.cfa.harvard.edu"
         tables = v.get_catalogs("J/ApJS/258/16")
         if tables:
             eb_df = tables[0].to_pandas()
@@ -187,6 +188,7 @@ def fetch_excluded_tic_set():
             pass
     try:
         v = Vizier(columns=["TIC"], row_limit=5000)
+        v.VIZIER_SERVER = "vizier.cfa.harvard.edu"
         tables = v.get_catalogs("J/ApJS/258/16")
         if tables:
             for val in tables[0]["TIC"]:

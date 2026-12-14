@@ -264,12 +264,14 @@ def run_triceratops_vetting(tic_id, sectors, time, flux, period, t0, transit_dep
 
     phase = ((time - t0) / period + 0.5) % 1.0 - 0.5
     mask = np.abs(phase) < 0.25
+    dt = float(np.median(np.diff(np.sort(time))))
     target = tr.target(ID=int(tic_id), sectors=list(sectors))
     target.calc_probs(
         time=phase[mask] * period,
         flux_0=flux[mask],
-        sigma_0=float(median_abs_deviation(flux, scale="normal")),
+        flux_err_0=float(median_abs_deviation(flux, scale="normal")),
         P_orb=float(period),
+        exptime=max(dt, 0.00139),
     )
     return {
         "FPP": float(target.FPP),

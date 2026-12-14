@@ -55,8 +55,35 @@ def fetch_tglc_lightcurve(tic_id, sector_num=21, cache_dir=".tglc_cache"):
     return lc, meta
 
 
-def fetch_tglc_patch(center_target="TIC 137728956", sector_num=21, cache_dir=".tglc_cache", min_tmag=13.5, max_tmag=16.0, max_stars=120):
-    """Run one TGLC patch (get_all_lc=True) to extract dozens of faint Tmag 13.5-16 stars at once."""
+def lookup_tic_patch_metadata(ra_deg, dec_deg, radius_deg=0.35):
+    """Fetch TIC Tmag, radius, and Teff for all stars in a sky patch in one query."""
+    from astroquery.mast import Catalogs
+    from astropy.coordinates import SkyCoord
+    import astropy.units as u
+
+    info = {}
+    try:
+        cat = Catalogs.query_region(
+            SkyCoord(float(ra_deg), float(dec_deg), unit="deg"),
+            radius=radius_deg * u.deg,
+            catalog="Tic",
+        )
+        for row in cat:
+            tic = str(row["ID"]).strip()
+            if tic.isdigit():
+                info[tic] = {
+                    "tmag": _safe_float(row["Tmag"]),
+                    "rad": _safe_float(row["rad"]),
+                    "teff": _safe_float(row["Teff"]),
+                }
+    except Exception:
+        pass
+    return info
+
+
+def fetch_tglc_patch(center_target="TIC 137728956", sector_num=21, cache_dir=".tglc_cache", min_tmag=13.5, max_tmag=16.0, max_stars=300):
+    """Run one TGLC patch (get_all_lc=True) to extract faint Tmag 13.5-16 stars directly from FFIs."""
+    from astroquery.mast import Catalogs
     from tglc.quick_lc import tglc_lc
 
     out_dir = Path(cache_dir) / f"patch_{str(center_target).replace(' ', '_')}_s{sector_num}"
@@ -75,6 +102,17 @@ def fetch_tglc_patch(center_target="TIC 137728956", sector_num=21, cache_dir=".t
             prior=None,
         )
         fits_files = list(out_dir.rglob("*.fits"))
+
+    # Pull TIC radii/Teff for the patch once so faint stars have stellar context
+    tic_meta = {}
+    try:
+        q_target = str(center_target).replace("TIC", "").strip()
+        if q_target.isdigit():
+            c = Catalogs.query_criteria(catalog="Tic", ID=q_target)
+            if len(c) > 0:
+                tic_meta = lookup_tic_patch_metadata(c[0]["ra"], c[0]["dec"], radius_deg=0.45)
+    except Exception:
+        pass
 
     results = []
     for fp in fits_files:
@@ -97,10 +135,11 @@ def fetch_tglc_patch(center_target="TIC 137728956", sector_num=21, cache_dir=".t
                 if np.sum(good) < 100:
                     continue
                 lc = lk.TessLightCurve(time=time[good], flux=flux[good])
+                extra = tic_meta.get(tic, {})
                 meta = {
                     "tmag": tmag,
-                    "rad": _safe_float(hdr.get("RADIUS")),
-                    "teff": _safe_float(hdr.get("TEFF")),
+                    "rad": _safe_float(hdr.get("RADIUS")) or extra.get("rad"),
+                    "teff": _safe_float(hdr.get("TEFF")) or extra.get("teff"),
                     "sector": hdr.get("SECTOR", sector_num),
                     "author": "TGLC_PSF",
                 }
@@ -112,7 +151,7 @@ def fetch_tglc_patch(center_target="TIC 137728956", sector_num=21, cache_dir=".t
     return results
 
 
-def fetch_lightcurve(tic_id, sector_num=None, prefer_tglc=False, allow_tglc=False):
+def fetch_lightcurve(tic_id, sector_num=None, prefer_tglc=False, allow_tglc=False, stitch_sectors=False):
     """Grab the best available TESS light curve (SPOC/TESS-SPOC/QLP, or TGLC PSF for faint stars)."""
     if prefer_tglc and sector_num is not None:
         try:
@@ -136,7 +175,17 @@ def fetch_lightcurve(tic_id, sector_num=None, prefer_tglc=False, allow_tglc=Fals
                 return None, {}
         return None, {}
 
-    lc = search_query[0].download()
+    if stitch_sectors and sector_num is None and len(search_query) > 1:
+        # Stitch multiple sectors for CVZ / multi-sector targets (boosts SNR by ~sqrt(N_sectors))
+        best_author = search_query.table["author"][0]
+        same_author = search_query[search_query.table["author"] == best_author]
+        lc_col = same_author[:6].download_all()
+        if lc_col is None or len(lc_col) == 0:
+            return None, {}
+        lc = lc_col.stitch()
+    else:
+        lc = search_query[0].download()
+
     if lc is None:
         return None, {}
 

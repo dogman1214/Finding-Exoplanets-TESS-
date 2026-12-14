@@ -1,4 +1,4 @@
-"""Screen faint TESS stars with BLS -> Dual-View CNN -> TLS -> TRICERATOPS vetting."""
+"""Screen unsearched faint TESS stars (TGLC FFI patches & Gaia/TIC M/K-dwarfs) with full vetting."""
 
 import csv
 import io
@@ -15,7 +15,7 @@ from astroquery.mast import Catalogs, Observations
 from astroquery.vizier import Vizier
 
 from build_vetting_dataset import metrics_to_vector
-from pipeline import build_folded_views, clean_and_detrend, fetch_lightcurve
+from pipeline import build_folded_views, clean_and_detrend, fetch_lightcurve, fetch_tglc_patch
 from vetting import (
     check_centroid_shift,
     compute_vetting_metrics,
@@ -51,13 +51,14 @@ def fetch_known_systems(exclude_ebs=True):
     if exclude_ebs:
         try:
             v = Vizier(columns=["TIC"], row_limit=5000)
+            v.VIZIER_SERVER = "vizier.cfa.harvard.edu"
             tables = v.get_catalogs("J/ApJS/258/16")
             if tables:
                 for val in tables[0]["TIC"]:
                     s = str(val).split(".")[0].strip()
                     if s.isdigit():
                         excluded.add(s)
-                print(f"  Prsa+22 EBs added to skip list")
+                print("  Prsa+22 EBs added to skip list")
         except Exception as e:
             print(f"  Warning: EB catalog fetch failed: {e}")
 
@@ -85,8 +86,8 @@ def fetch_mast_sector_targets(sector=21):
     return tics
 
 
-def filter_faint_stars(tics, min_tmag=12.5, max_tmag=16.5, batch_size=300, max_to_check=3000):
-    """Filter TIC list to higher-magnitude (fainter) stars under-vetted by standard pipelines."""
+def filter_faint_stars(tics, min_tmag=13.5, max_tmag=16.0, max_rad=None, batch_size=300, max_to_check=3000):
+    """Filter TIC list to higher-magnitude (fainter) stars, optionally keeping cool M/K-dwarfs."""
     faint = []
     subset = tics[:max_to_check]
     print(f"Filtering {len(subset)} targets for Tmag in [{min_tmag}, {max_tmag}]...")
@@ -100,8 +101,13 @@ def filter_faint_stars(tics, min_tmag=12.5, max_tmag=16.5, batch_size=300, max_t
                 if tmag is None or np.ma.is_masked(tmag) or not np.isfinite(tmag):
                     continue
                 tval = float(tmag)
-                if min_tmag <= tval <= max_tmag:
-                    faint.append((str(row["ID"]).strip(), tval))
+                if not (min_tmag <= tval <= max_tmag):
+                    continue
+                if max_rad is not None:
+                    rad = row["rad"]
+                    if rad is None or np.ma.is_masked(rad) or not np.isfinite(rad) or float(rad) > max_rad:
+                        continue
+                faint.append((str(row["ID"]).strip(), tval))
         except Exception as e:
             print(f"TIC batch query error ({i}): {e}")
             continue
@@ -116,7 +122,6 @@ def save_vetting_plot(tic, sector, tmag, time, detrended, period, t0, duration, 
     phase = ((time - t0) / period + 0.5) % 1.0 - 0.5
     cycle = np.floor((time - t0) / period + 0.5)
 
-    # Left: full phase fold (shows secondary eclipses / out-of-transit waves)
     axes[0].scatter(phase, detrended, s=2, alpha=0.35, color="slategray")
     bins_g = np.linspace(-0.5, 0.5, 101)
     med_g = [np.median(detrended[(phase >= a) & (phase < b)]) if np.any((phase >= a) & (phase < b)) else np.nan for a, b in zip(bins_g[:-1], bins_g[1:])]
@@ -126,7 +131,6 @@ def save_vetting_plot(tic, sector, tmag, time, detrended, period, t0, duration, 
     axes[0].set_ylabel("Detrended Flux")
     axes[0].grid(alpha=0.3)
 
-    # Right: local zoom split by odd vs even transits
     win = np.clip(2.5 * duration / period, 0.02, 0.2)
     odd_m = (np.abs(phase) <= win) & ((cycle % 2) == 1)
     even_m = (np.abs(phase) <= win) & ((cycle % 2) == 0)
@@ -161,166 +165,107 @@ def _tag_phenomenon(reason):
     return "other_anomaly"
 
 
-def screen_candidates(
-    sector=21,
-    max_candidates=50,
-    cnn_threshold=0.75,
-    min_tmag=13.5,
-    max_tmag=16.0,
-    prefer_tglc=True,
-    run_triceratops=True,
-):
-    model_path = "exoplanet_vetter.keras"
-    if not os.path.exists(model_path):
-        print(f"Error: {model_path} not found. Run cnn_model.py first.", file=sys.stderr)
-        sys.exit(1)
+def _vet_single_lightcurve(tic, sector, lc, meta, model, cnn_threshold=0.75, max_noise=0.12, run_triceratops=True):
+    """Run BLS -> hard gates -> dual-view CNN -> pixel NEB check -> TLS -> TRICERATOPS on one star."""
+    tmag = meta.get("tmag")
+    time, raw_norm, detrended = clean_and_detrend(lc, max_noise=max_noise)
+    if time is None:
+        return None, None
 
-    model = tf.keras.models.load_model(model_path)
-    excluded = fetch_known_systems(exclude_ebs=True)
-    all_targets = fetch_mast_sector_targets(sector=sector)
-    uncovered = [t for t in all_targets if t not in excluded]
-    print(f"{len(uncovered)} targets left after skipping known systems/TOIs/EBs")
+    bls_res = run_bls_search(time, detrended)
+    if bls_res["snr"] < 5.0:
+        return None, None
 
-    faint_targets = filter_faint_stars(uncovered, min_tmag=min_tmag, max_tmag=max_tmag)
-    if not faint_targets:
-        faint_targets = [(t, None) for t in uncovered]
-
-    results = []
-    archived = []
-    checked = 0
-
-    for tic, tmag in faint_targets:
-        if checked >= max_candidates:
-            break
-        checked += 1
-
-        use_tglc = prefer_tglc and (tmag is None or tmag > 13.5)
-        lc, meta = fetch_lightcurve(tic, sector_num=sector, prefer_tglc=use_tglc, allow_tglc=use_tglc)
-        if lc is None:
-            continue
-        if tmag is None:
-            tmag = meta.get("tmag")
-
-        time, raw_norm, detrended = clean_and_detrend(lc, max_noise=0.05)
-        if time is None:
-            continue
-
-        # 1. BLS search
-        bls_res = run_bls_search(time, detrended)
-        if bls_res["snr"] < 5.0:
-            continue
-
-        # 2. Physical false-positive gates
-        metrics = compute_vetting_metrics(
-            time, raw_norm, detrended,
-            bls_res["period"], bls_res["t0"], bls_res["duration"],
-            bls_snr=bls_res["snr"], bls_sde=bls_res["sde"],
-            star_radius_rsun=meta.get("rad"), tmag=tmag,
-        )
-        ok, reason = passes_hard_vetting(metrics)
-        if not ok:
-            print(f"TIC {tic}: archived as {_tag_phenomenon(reason)} ({reason})")
-            archived.append({
-                "tic": tic,
-                "sector": sector,
-                "tmag": tmag,
-                "period": bls_res["period"],
-                "depth": metrics["depth"],
-                "bls_snr": metrics["transit_snr"],
-                "odd_even_sigma": metrics["odd_even_sigma"],
-                "secondary_snr": metrics["secondary_snr"],
-                "rot_period": metrics["rot_period"],
-                "cnn_score": None,
-                "rejection_reason": reason,
-                "phenomenon_tag": _tag_phenomenon(reason),
-            })
-            continue
-
-        # 3. Dual-view CNN vetting
-        views = build_folded_views(time, detrended, bls_res["period"], bls_res["t0"], bls_res["duration"])
-        model_inputs = {
-            "global_view": views["global_view"][np.newaxis, ..., np.newaxis],
-            "local_view": views["local_view"][np.newaxis, ..., np.newaxis],
-            "odd_even_view": np.stack([views["odd_view"], views["even_view"]], axis=-1)[np.newaxis, ...],
-            "scalars": metrics_to_vector(metrics)[np.newaxis, ...],
+    metrics = compute_vetting_metrics(
+        time, raw_norm, detrended,
+        bls_res["period"], bls_res["t0"], bls_res["duration"],
+        bls_snr=bls_res["snr"], bls_sde=bls_res["sde"],
+        star_radius_rsun=meta.get("rad"), tmag=tmag,
+    )
+    ok, reason = passes_hard_vetting(metrics)
+    if not ok:
+        print(f"TIC {tic}: archived as {_tag_phenomenon(reason)} ({reason})")
+        return None, {
+            "tic": tic, "sector": sector, "tmag": tmag,
+            "period": bls_res["period"], "depth": metrics["depth"],
+            "bls_snr": metrics["transit_snr"], "odd_even_sigma": metrics["odd_even_sigma"],
+            "secondary_snr": metrics["secondary_snr"], "rot_period": metrics["rot_period"],
+            "cnn_score": None, "rejection_reason": reason, "phenomenon_tag": _tag_phenomenon(reason),
         }
-        cnn_score = float(model.predict(model_inputs, verbose=0)[0][0])
-        print(f"TIC {tic} (Tmag={tmag}): BLS_SNR={bls_res['snr']:.1f}, P={bls_res['period']:.4f}d, CNN={cnn_score:.3f}")
 
-        if cnn_score < cnn_threshold:
-            archived.append({
-                "tic": tic,
-                "sector": sector,
-                "tmag": tmag,
-                "period": bls_res["period"],
-                "depth": metrics["depth"],
-                "bls_snr": metrics["transit_snr"],
-                "odd_even_sigma": metrics["odd_even_sigma"],
-                "secondary_snr": metrics["secondary_snr"],
-                "rot_period": metrics["rot_period"],
-                "cnn_score": cnn_score,
-                "rejection_reason": "below_cnn_threshold",
-                "phenomenon_tag": "low_cnn_anomaly",
-            })
-            continue
+    views = build_folded_views(time, detrended, bls_res["period"], bls_res["t0"], bls_res["duration"])
+    model_inputs = {
+        "global_view": views["global_view"][np.newaxis, ..., np.newaxis],
+        "local_view": views["local_view"][np.newaxis, ..., np.newaxis],
+        "odd_even_view": np.stack([views["odd_view"], views["even_view"]], axis=-1)[np.newaxis, ...],
+        "scalars": metrics_to_vector(metrics)[np.newaxis, ...],
+    }
+    cnn_score = float(model.predict(model_inputs, verbose=0)[0][0])
+    print(f"TIC {tic} (Tmag={tmag}): BLS_SNR={bls_res['snr']:.1f}, P={bls_res['period']:.4f}d, CNN={cnn_score:.3f}")
 
-        # 4. Pixel difference-image NEB check before expensive TLS/TRICERATOPS
+    if cnn_score < cnn_threshold:
+        return None, {
+            "tic": tic, "sector": sector, "tmag": tmag,
+            "period": bls_res["period"], "depth": metrics["depth"],
+            "bls_snr": metrics["transit_snr"], "odd_even_sigma": metrics["odd_even_sigma"],
+            "secondary_snr": metrics["secondary_snr"], "rot_period": metrics["rot_period"],
+            "cnn_score": cnn_score, "rejection_reason": "below_cnn_threshold", "phenomenon_tag": "low_cnn_anomaly",
+        }
+
+    centroid_res = None
+    if str(tic).isdigit():
         centroid_res = check_centroid_shift(tic, sector, bls_res["period"], bls_res["t0"], bls_res["duration"])
         if centroid_res and centroid_res.get("is_neb"):
-            print(f"TIC {tic}: rejected as Nearby Eclipsing Binary (diff_peak={centroid_res['diff_peak_offset_px']:.2f}px)")
-            archived.append({
-                "tic": tic,
-                "sector": sector,
-                "tmag": tmag,
-                "period": bls_res["period"],
-                "depth": metrics["depth"],
-                "bls_snr": metrics["transit_snr"],
-                "odd_even_sigma": metrics["odd_even_sigma"],
-                "secondary_snr": metrics["secondary_snr"],
-                "rot_period": metrics["rot_period"],
-                "cnn_score": cnn_score,
-                "rejection_reason": "neb_offset",
-                "phenomenon_tag": "neb_offset",
-            })
-            continue
+            print(f"TIC {tic}: archived as Nearby Eclipsing Binary (diff_peak={centroid_res['diff_peak_offset_px']:.2f}px)")
+            return None, {
+                "tic": tic, "sector": sector, "tmag": tmag,
+                "period": bls_res["period"], "depth": metrics["depth"],
+                "bls_snr": metrics["transit_snr"], "odd_even_sigma": metrics["odd_even_sigma"],
+                "secondary_snr": metrics["secondary_snr"], "rot_period": metrics["rot_period"],
+                "cnn_score": cnn_score, "rejection_reason": "neb_offset", "phenomenon_tag": "neb_offset",
+            }
 
-        # 5. TLS refinement + TRICERATOPS validation on finalists
-        tls_res = None
+    tls_res = None
+    try:
+        tls_res = run_tls_refinement(time, detrended, bls_period=bls_res["period"], star_radius=meta.get("rad"))
+    except Exception as e:
+        print(f"  TLS warning on TIC {tic}: {e}")
+
+    tric_res = None
+    if run_triceratops and str(tic).isdigit():
         try:
-            tls_res = run_tls_refinement(time, detrended, bls_period=bls_res["period"], star_radius=meta.get("rad"))
+            tric_res = run_triceratops_vetting(
+                tic, [sector], time, detrended,
+                bls_res["period"], bls_res["t0"], metrics["depth"],
+            )
         except Exception as e:
-            print(f"  TLS warning on TIC {tic}: {e}")
+            print(f"  TRICERATOPS warning on TIC {tic}: {e}")
 
-        tric_res = None
-        if run_triceratops:
-            try:
-                tric_res = run_triceratops_vetting(
-                    tic, [sector], time, detrended,
-                    bls_res["period"], bls_res["t0"], metrics["depth"],
-                )
-            except Exception as e:
-                print(f"  TRICERATOPS warning on TIC {tic}: {e}")
+    save_vetting_plot(tic, sector, tmag, time, detrended, bls_res["period"], bls_res["t0"], bls_res["duration"], cnn_score, metrics, tls_res, tric_res)
 
-        save_vetting_plot(tic, sector, tmag, time, detrended, bls_res["period"], bls_res["t0"], bls_res["duration"], cnn_score, metrics, tls_res, tric_res)
+    return {
+        "tic": tic,
+        "sector": sector,
+        "tmag": tmag,
+        "rad": meta.get("rad"),
+        "author": meta.get("author"),
+        "cnn_score": cnn_score,
+        "bls_period": bls_res["period"],
+        "bls_depth": metrics["depth"],
+        "bls_snr": metrics["transit_snr"],
+        "odd_even_sigma": metrics["odd_even_sigma"],
+        "secondary_snr": metrics["secondary_snr"],
+        "implied_rjup": metrics["implied_rjup"],
+        "tls_sde": tls_res["sde"] if tls_res else None,
+        "diff_peak_offset_px": centroid_res["diff_peak_offset_px"] if centroid_res else None,
+        "diff_centroid_offset_px": centroid_res["diff_centroid_offset_px"] if centroid_res else None,
+        "centroid_shift_sigma": centroid_res["shift_sigma"] if centroid_res else None,
+        "fpp": tric_res["FPP"] if tric_res else None,
+        "nfpp": tric_res["NFPP"] if tric_res else None,
+    }, None
 
-        results.append({
-            "tic": tic,
-            "sector": sector,
-            "tmag": tmag,
-            "cnn_score": cnn_score,
-            "bls_period": bls_res["period"],
-            "bls_depth": metrics["depth"],
-            "bls_snr": metrics["transit_snr"],
-            "odd_even_sigma": metrics["odd_even_sigma"],
-            "secondary_snr": metrics["secondary_snr"],
-            "implied_rjup": metrics["implied_rjup"],
-            "tls_sde": tls_res["sde"] if tls_res else None,
-            "diff_peak_offset_px": centroid_res["diff_peak_offset_px"] if centroid_res else None,
-            "centroid_shift_sigma": centroid_res["shift_sigma"] if centroid_res else None,
-            "fpp": tric_res["FPP"] if tric_res else None,
-            "nfpp": tric_res["NFPP"] if tric_res else None,
-        })
 
+def _write_outputs(results, archived):
     if archived:
         with open("archived_phenomena.csv", "w", newline="") as f:
             writer = csv.DictWriter(f, fieldnames=list(archived[0].keys()))
@@ -333,10 +278,121 @@ def screen_candidates(
             writer = csv.DictWriter(f, fieldnames=list(results[0].keys()))
             writer.writeheader()
             writer.writerows(results)
-        print(f"\nSaved {len(results)} vetted candidates -> vetted_candidates.csv")
+        print(f"\nDone. Saved {len(results)} vetted candidates -> vetted_candidates.csv")
     else:
         print("\nDone. No candidates cleared all vetting gates.")
 
 
+def screen_tglc_patch(
+    center_target="TIC 137728956",
+    sector=21,
+    min_tmag=13.5,
+    max_tmag=16.0,
+    only_mk_dwarfs=False,
+    max_rad=0.75,
+    max_stars=300,
+    cnn_threshold=0.75,
+    max_noise=0.12,
+    run_triceratops=True,
+):
+    """
+    Scan ALL faint stars (13.5 < Tmag <= 16.0) in a sky patch using Gaia-deblended TGLC
+    FFI light curves — reaches unsearched stars that have no pre-made MAST light curves.
+    """
+    model_path = "exoplanet_vetter.keras"
+    if not os.path.exists(model_path):
+        print(f"Error: {model_path} not found. Run cnn_model.py first.", file=sys.stderr)
+        sys.exit(1)
+
+    model = tf.keras.models.load_model(model_path)
+    excluded = fetch_known_systems(exclude_ebs=True)
+
+    stars = fetch_tglc_patch(
+        center_target=center_target,
+        sector_num=sector,
+        min_tmag=min_tmag,
+        max_tmag=max_tmag,
+        max_stars=max_stars,
+    )
+    print(f"Extracted {len(stars)} faint TGLC stars from patch around {center_target} (S{sector})")
+
+    results, archived = [], []
+    for tic, lc, meta in stars:
+        if tic in excluded:
+            continue
+        if only_mk_dwarfs:
+            rad = meta.get("rad")
+            teff = meta.get("teff")
+            if (rad is None or rad > max_rad) and (teff is None or teff > 5200):
+                continue
+
+        cand, arch = _vet_single_lightcurve(
+            tic, sector, lc, meta, model,
+            cnn_threshold=cnn_threshold, max_noise=max_noise, run_triceratops=run_triceratops,
+        )
+        if cand:
+            results.append(cand)
+        elif arch:
+            archived.append(arch)
+
+    _write_outputs(results, archived)
+    return results, archived
+
+
+def screen_candidates(
+    sector=21,
+    max_candidates=50,
+    cnn_threshold=0.75,
+    min_tmag=13.5,
+    max_tmag=16.0,
+    max_rad=None,
+    prefer_tglc=True,
+    max_noise=0.12,
+    run_triceratops=True,
+):
+    """Screen a MAST sector target list (uses TGLC for faint stars when missing from SPOC/QLP)."""
+    model_path = "exoplanet_vetter.keras"
+    if not os.path.exists(model_path):
+        print(f"Error: {model_path} not found. Run cnn_model.py first.", file=sys.stderr)
+        sys.exit(1)
+
+    model = tf.keras.models.load_model(model_path)
+    excluded = fetch_known_systems(exclude_ebs=True)
+    all_targets = fetch_mast_sector_targets(sector=sector)
+    uncovered = [t for t in all_targets if t not in excluded]
+    print(f"{len(uncovered)} targets left after skipping known systems/TOIs/EBs")
+
+    faint_targets = filter_faint_stars(uncovered, min_tmag=min_tmag, max_tmag=max_tmag, max_rad=max_rad)
+    if not faint_targets:
+        faint_targets = [(t, None) for t in uncovered]
+
+    results, archived = [], []
+    checked = 0
+
+    for tic, tmag in faint_targets:
+        if checked >= max_candidates:
+            break
+        checked += 1
+
+        use_tglc = prefer_tglc and (tmag is None or tmag > 13.5)
+        lc, meta = fetch_lightcurve(tic, sector_num=sector, prefer_tglc=use_tglc, allow_tglc=use_tglc)
+        if lc is None:
+            continue
+        if tmag is not None and meta.get("tmag") is None:
+            meta["tmag"] = tmag
+
+        cand, arch = _vet_single_lightcurve(
+            tic, sector, lc, meta, model,
+            cnn_threshold=cnn_threshold, max_noise=max_noise, run_triceratops=run_triceratops,
+        )
+        if cand:
+            results.append(cand)
+        elif arch:
+            archived.append(arch)
+
+    _write_outputs(results, archived)
+    return results, archived
+
+
 if __name__ == "__main__":
-    print("Run screen_candidates(...) once exoplanet_vetter.keras is trained and validated.")
+    print("Ready. Use screen_tglc_patch(...) for unsearched Gaia/TGLC faint stars, or screen_candidates(...) for MAST targets.")
