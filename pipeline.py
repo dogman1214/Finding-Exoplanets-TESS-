@@ -55,35 +55,31 @@ def fetch_tglc_lightcurve(tic_id, sector_num=21, cache_dir=".tglc_cache"):
     return lc, meta
 
 
-def lookup_tic_patch_metadata(ra_deg, dec_deg, radius_deg=0.35):
-    """Fetch TIC Tmag, radius, and Teff for all stars in a sky patch in one query."""
+def lookup_tic_list_metadata(tic_ids, batch_size=250):
+    """Fetch TIC Tmag, radius, and Teff in safe ID batches (avoids dense galactic cone-search hangs)."""
     from astroquery.mast import Catalogs
-    from astropy.coordinates import SkyCoord
-    import astropy.units as u
 
     info = {}
-    try:
-        cat = Catalogs.query_region(
-            SkyCoord(float(ra_deg), float(dec_deg), unit="deg"),
-            radius=radius_deg * u.deg,
-            catalog="Tic",
-        )
-        for row in cat:
-            tic = str(row["ID"]).strip()
-            if tic.isdigit():
-                info[tic] = {
-                    "tmag": _safe_float(row["Tmag"]),
-                    "rad": _safe_float(row["rad"]),
-                    "teff": _safe_float(row["Teff"]),
-                }
-    except Exception:
-        pass
+    clean_ids = [str(t).strip() for t in tic_ids if str(t).strip().isdigit()]
+    for i in range(0, len(clean_ids), batch_size):
+        batch = clean_ids[i : i + batch_size]
+        try:
+            cat = Catalogs.query_criteria(catalog="Tic", ID=batch)
+            for row in cat:
+                tic = str(row["ID"]).strip()
+                if tic.isdigit():
+                    info[tic] = {
+                        "tmag": _safe_float(row["Tmag"]),
+                        "rad": _safe_float(row["rad"]),
+                        "teff": _safe_float(row["Teff"]),
+                    }
+        except Exception:
+            continue
     return info
 
 
 def fetch_tglc_patch(center_target="TIC 137728956", sector_num=21, cache_dir=".tglc_cache", min_tmag=13.5, max_tmag=16.0, max_stars=300, size=50):
     """Run one TGLC patch (get_all_lc=True) to extract faint Tmag 13.5-16 stars directly from FFIs."""
-    from astroquery.mast import Catalogs
     from tglc.quick_lc import tglc_lc
 
     out_dir = Path(cache_dir) / f"patch_{str(center_target).replace(' ', '_')}_s{sector_num}"
@@ -103,18 +99,9 @@ def fetch_tglc_patch(center_target="TIC 137728956", sector_num=21, cache_dir=".t
         )
         fits_files = list(out_dir.rglob("*.fits"))
 
-    # Pull TIC radii/Teff for the patch once so faint stars have stellar context
-    tic_meta = {}
-    try:
-        q_target = str(center_target).replace("TIC", "").strip()
-        if q_target.isdigit():
-            c = Catalogs.query_criteria(catalog="Tic", ID=q_target)
-            if len(c) > 0:
-                tic_meta = lookup_tic_patch_metadata(c[0]["ra"], c[0]["dec"], radius_deg=0.45)
-    except Exception:
-        pass
-
-    results = []
+    print(f"Scanning {len(fits_files)} cached TGLC FITS files for Tmag in [{min_tmag}, {max_tmag}]...")
+    raw_entries = []
+    need_meta_tics = []
     for fp in fits_files:
         try:
             with fits.open(fp) as hdul:
@@ -134,20 +121,31 @@ def fetch_tglc_patch(center_target="TIC 137728956", sector_num=21, cache_dir=".t
                 good = np.isfinite(time) & np.isfinite(flux) & (tflags == 0) & (gflags == 0)
                 if np.sum(good) < 100:
                     continue
-                lc = lk.TessLightCurve(time=time[good], flux=flux[good])
-                extra = tic_meta.get(tic, {})
-                meta = {
+                rad = _safe_float(hdr.get("RADIUS"))
+                teff = _safe_float(hdr.get("TEFF"))
+                if (rad is None or teff is None) and tic.isdigit():
+                    need_meta_tics.append(tic)
+                raw_entries.append((tic, lk.TessLightCurve(time=time[good], flux=flux[good]), {
                     "tmag": tmag,
-                    "rad": _safe_float(hdr.get("RADIUS")) or extra.get("rad"),
-                    "teff": _safe_float(hdr.get("TEFF")) or extra.get("teff"),
+                    "rad": rad,
+                    "teff": teff,
                     "sector": hdr.get("SECTOR", sector_num),
                     "author": "TGLC_PSF",
-                }
-                results.append((tic, lc, meta))
-                if len(results) >= max_stars:
+                }))
+                if len(raw_entries) >= max_stars:
                     break
         except Exception:
             continue
+
+    tic_meta = lookup_tic_list_metadata(need_meta_tics) if need_meta_tics else {}
+    results = []
+    for tic, lc, meta in raw_entries:
+        extra = tic_meta.get(tic, {})
+        if meta["rad"] is None:
+            meta["rad"] = extra.get("rad")
+        if meta["teff"] is None:
+            meta["teff"] = extra.get("teff")
+        results.append((tic, lc, meta))
     return results
 
 
