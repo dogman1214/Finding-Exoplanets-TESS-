@@ -587,7 +587,7 @@ def screen_gaia_dr4_mk_dwarfs(
           AND ruwe < 1.25
     """
     print(f"Querying Gaia DR4 around ({ra_deg}, {dec_deg}) r={radius_deg}deg for faint M/K-dwarfs...")
-    rows = Gaia.launch_job(q).get_results()
+    rows = Gaia.launch_job_async(q).get_results()
     print(f"Gaia DR4 returned {len(rows)} clean faint M/K-dwarfs")
 
     results, archived = [], []
