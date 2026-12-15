@@ -388,12 +388,15 @@ def _vet_single_lightcurve(tic, sector, lc, meta, model, cnn_threshold=0.75, max
         "author": meta.get("author"),
         "cnn_score": cnn_score,
         "bls_period": bls_res["period"],
+        "bls_t0": bls_res["t0"],
+        "bls_duration": bls_res["duration"],
         "bls_depth": metrics["depth"],
         "bls_snr": metrics["transit_snr"],
         "odd_even_sigma": metrics["odd_even_sigma"],
         "secondary_snr": metrics["secondary_snr"],
         "implied_rjup": metrics["implied_rjup"],
         "tls_sde": tls_res["sde"] if tls_res else None,
+        "neb_checked": centroid_res is not None,
         "diff_peak_offset_px": centroid_res["diff_peak_offset_px"] if centroid_res else None,
         "diff_centroid_offset_px": centroid_res["diff_centroid_offset_px"] if centroid_res else None,
         "centroid_shift_sigma": centroid_res["shift_sigma"] if centroid_res else None,
@@ -489,6 +492,98 @@ def screen_tglc_patch(
     return results, archived
 
 
+def screen_cvz_tglc_patch(
+    center_target="TIC 229738761",
+    sectors=(20, 21, 22),
+    min_tmag=13.5,
+    max_tmag=16.0,
+    only_mk_dwarfs=False,
+    max_rad=0.75,
+    max_stars=400,
+    cnn_threshold=0.72,
+    max_noise=0.12,
+    run_triceratops=True,
+):
+    """
+    Stack multiple TESS sectors across a Continuous Viewing Zone (CVZ) TGLC patch (~81 days for 3 sectors)
+    so shallow faint-star planet transits clear BLS noise and single-sector artifacts drop away.
+    """
+    import lightkurve as lk
+
+    model_path = "exoplanet_vetter.keras"
+    if not os.path.exists(model_path):
+        print(f"Error: {model_path} not found. Run cnn_model.py first.", file=sys.stderr)
+        sys.exit(1)
+
+    model = tf.keras.models.load_model(model_path)
+    excluded = fetch_known_systems(exclude_ebs=True)
+    if os.path.exists("vetting_dataset.npz"):
+        excluded.update(str(t) for t in np.load("vetting_dataset.npz")["tics"])
+
+    grouped = {}
+    for sec in sectors:
+        patch = fetch_tglc_patch(
+            center_target=center_target,
+            sector_num=sec,
+            min_tmag=min_tmag,
+            max_tmag=max_tmag,
+            max_stars=max_stars,
+            size=45,
+        )
+        print(f"Loaded {len(patch)} faint stars around {center_target} (S{sec})")
+        for tic, lc, meta in patch:
+            if tic in excluded:
+                continue
+            grouped.setdefault(tic, {"lcs": [], "meta": meta, "sectors": []})
+            grouped[tic]["lcs"].append(lc.normalize())
+            grouped[tic]["sectors"].append(sec)
+            for k in ("rad", "teff", "ra", "dec"):
+                if grouped[tic]["meta"].get(k) is None and meta.get(k) is not None:
+                    grouped[tic]["meta"][k] = meta[k]
+
+    print(f"Stitching & vetting {len(grouped)} unique faint CVZ stars across sectors {list(sectors)}...")
+    results, archived = [], []
+    for tic, bundle in grouped.items():
+        meta = bundle["meta"]
+        if only_mk_dwarfs:
+            rad, teff = meta.get("rad"), meta.get("teff")
+            if (rad is None or rad > max_rad) and (teff is None or teff > 5200):
+                continue
+        stitched = lk.LightCurveCollection(bundle["lcs"]).stitch() if len(bundle["lcs"]) > 1 else bundle["lcs"][0]
+        primary_sec = bundle["sectors"][len(bundle["sectors"]) // 2]
+        cand, arch = _vet_single_lightcurve(
+            tic, primary_sec, stitched, meta, model,
+            cnn_threshold=cnn_threshold, max_noise=max_noise, run_triceratops=run_triceratops,
+        )
+        if cand:
+            # Verify candidate on a 2nd sector pixel cutout too so single-sector glitches never pass
+            if len(bundle["sectors"]) > 1 and (str(tic).isdigit() or (meta.get("ra") is not None and meta.get("dec") is not None)):
+                sec2 = next(s for s in bundle["sectors"] if s != primary_sec)
+                neb2 = check_centroid_shift(
+                    tic, sec2, cand["bls_period"], cand["bls_t0"], cand["bls_duration"],
+                    ra=meta.get("ra"), dec=meta.get("dec"),
+                )
+                if neb2 and neb2.get("is_neb"):
+                    print(f"TIC {tic}: rejected by 2nd-sector (S{sec2}) NEB check ({neb2['diff_peak_offset_px']:.2f}px)")
+                    arch_neb = _archive_record(
+                        tic, sec2, meta, "neb_offset",
+                        bls_res={"period": cand["bls_period"], "snr": cand["bls_snr"]},
+                        cnn_score=cand["cnn_score"], centroid_res=neb2,
+                    )
+                    archived.append(arch_neb)
+                    _append_dedup_csv("archived_phenomena.csv", [arch_neb])
+                    continue
+            cand["n_sectors"] = len(bundle["sectors"])
+            results.append(cand)
+            _append_dedup_csv("vetted_candidates.csv", [cand])
+        elif arch:
+            archived.append(arch)
+            _append_dedup_csv("archived_phenomena.csv", [arch])
+
+    _write_outputs(results, archived)
+    return results, archived
+
+
 def screen_candidates(
     sector=21,
     max_candidates=50,
@@ -539,6 +634,98 @@ def screen_candidates(
             results.append(cand)
         elif arch:
             archived.append(arch)
+
+    _write_outputs(results, archived)
+    return results, archived
+
+
+def screen_cvz_tglc_patch(
+    center_target="TIC 229738761",
+    sectors=(20, 21, 22),
+    min_tmag=13.5,
+    max_tmag=16.0,
+    only_mk_dwarfs=False,
+    max_rad=0.75,
+    max_stars=400,
+    cnn_threshold=0.72,
+    max_noise=0.12,
+    run_triceratops=True,
+):
+    """
+    Stack multiple TESS sectors across a Continuous Viewing Zone (CVZ) TGLC patch (~81 days for 3 sectors)
+    so shallow faint-star planet transits clear BLS noise and single-sector artifacts drop away.
+    """
+    import lightkurve as lk
+
+    model_path = "exoplanet_vetter.keras"
+    if not os.path.exists(model_path):
+        print(f"Error: {model_path} not found. Run cnn_model.py first.", file=sys.stderr)
+        sys.exit(1)
+
+    model = tf.keras.models.load_model(model_path)
+    excluded = fetch_known_systems(exclude_ebs=True)
+    if os.path.exists("vetting_dataset.npz"):
+        excluded.update(str(t) for t in np.load("vetting_dataset.npz")["tics"])
+
+    grouped = {}
+    for sec in sectors:
+        patch = fetch_tglc_patch(
+            center_target=center_target,
+            sector_num=sec,
+            min_tmag=min_tmag,
+            max_tmag=max_tmag,
+            max_stars=max_stars,
+            size=45,
+        )
+        print(f"Loaded {len(patch)} faint stars around {center_target} (S{sec})")
+        for tic, lc, meta in patch:
+            if tic in excluded:
+                continue
+            grouped.setdefault(tic, {"lcs": [], "meta": meta, "sectors": []})
+            grouped[tic]["lcs"].append(lc.normalize())
+            grouped[tic]["sectors"].append(sec)
+            for k in ("rad", "teff", "ra", "dec"):
+                if grouped[tic]["meta"].get(k) is None and meta.get(k) is not None:
+                    grouped[tic]["meta"][k] = meta[k]
+
+    print(f"Stitching & vetting {len(grouped)} unique faint CVZ stars across sectors {list(sectors)}...")
+    results, archived = [], []
+    for tic, bundle in grouped.items():
+        meta = bundle["meta"]
+        if only_mk_dwarfs:
+            rad, teff = meta.get("rad"), meta.get("teff")
+            if (rad is None or rad > max_rad) and (teff is None or teff > 5200):
+                continue
+        stitched = lk.LightCurveCollection(bundle["lcs"]).stitch() if len(bundle["lcs"]) > 1 else bundle["lcs"][0]
+        primary_sec = bundle["sectors"][len(bundle["sectors"]) // 2]
+        cand, arch = _vet_single_lightcurve(
+            tic, primary_sec, stitched, meta, model,
+            cnn_threshold=cnn_threshold, max_noise=max_noise, run_triceratops=run_triceratops,
+        )
+        if cand:
+            # Verify candidate on a 2nd sector pixel cutout too so single-sector glitches never pass
+            if len(bundle["sectors"]) > 1 and (str(tic).isdigit() or (meta.get("ra") is not None and meta.get("dec") is not None)):
+                sec2 = next(s for s in bundle["sectors"] if s != primary_sec)
+                neb2 = check_centroid_shift(
+                    tic, sec2, cand["bls_period"], cand["bls_t0"], cand["bls_duration"],
+                    ra=meta.get("ra"), dec=meta.get("dec"),
+                )
+                if neb2 and neb2.get("is_neb"):
+                    print(f"TIC {tic}: rejected by 2nd-sector (S{sec2}) NEB check ({neb2['diff_peak_offset_px']:.2f}px)")
+                    arch_neb = _archive_record(
+                        tic, sec2, meta, "neb_offset",
+                        bls_res={"period": cand["bls_period"], "snr": cand["bls_snr"]},
+                        cnn_score=cand["cnn_score"], centroid_res=neb2,
+                    )
+                    archived.append(arch_neb)
+                    _append_dedup_csv("archived_phenomena.csv", [arch_neb])
+                    continue
+            cand["n_sectors"] = len(bundle["sectors"])
+            results.append(cand)
+            _append_dedup_csv("vetted_candidates.csv", [cand])
+        elif arch:
+            archived.append(arch)
+            _append_dedup_csv("archived_phenomena.csv", [arch])
 
     _write_outputs(results, archived)
     return results, archived
@@ -634,6 +821,98 @@ def screen_gaia_dr4_mk_dwarfs(
             cnn_threshold=cnn_threshold, max_noise=max_noise, run_triceratops=run_triceratops,
         )
         if cand:
+            results.append(cand)
+            _append_dedup_csv("vetted_candidates.csv", [cand])
+        elif arch:
+            archived.append(arch)
+            _append_dedup_csv("archived_phenomena.csv", [arch])
+
+    _write_outputs(results, archived)
+    return results, archived
+
+
+def screen_cvz_tglc_patch(
+    center_target="TIC 229738761",
+    sectors=(20, 21, 22),
+    min_tmag=13.5,
+    max_tmag=16.0,
+    only_mk_dwarfs=False,
+    max_rad=0.75,
+    max_stars=400,
+    cnn_threshold=0.72,
+    max_noise=0.12,
+    run_triceratops=True,
+):
+    """
+    Stack multiple TESS sectors across a Continuous Viewing Zone (CVZ) TGLC patch (~81 days for 3 sectors)
+    so shallow faint-star planet transits clear BLS noise and single-sector artifacts drop away.
+    """
+    import lightkurve as lk
+
+    model_path = "exoplanet_vetter.keras"
+    if not os.path.exists(model_path):
+        print(f"Error: {model_path} not found. Run cnn_model.py first.", file=sys.stderr)
+        sys.exit(1)
+
+    model = tf.keras.models.load_model(model_path)
+    excluded = fetch_known_systems(exclude_ebs=True)
+    if os.path.exists("vetting_dataset.npz"):
+        excluded.update(str(t) for t in np.load("vetting_dataset.npz")["tics"])
+
+    grouped = {}
+    for sec in sectors:
+        patch = fetch_tglc_patch(
+            center_target=center_target,
+            sector_num=sec,
+            min_tmag=min_tmag,
+            max_tmag=max_tmag,
+            max_stars=max_stars,
+            size=45,
+        )
+        print(f"Loaded {len(patch)} faint stars around {center_target} (S{sec})")
+        for tic, lc, meta in patch:
+            if tic in excluded:
+                continue
+            grouped.setdefault(tic, {"lcs": [], "meta": meta, "sectors": []})
+            grouped[tic]["lcs"].append(lc.normalize())
+            grouped[tic]["sectors"].append(sec)
+            for k in ("rad", "teff", "ra", "dec"):
+                if grouped[tic]["meta"].get(k) is None and meta.get(k) is not None:
+                    grouped[tic]["meta"][k] = meta[k]
+
+    print(f"Stitching & vetting {len(grouped)} unique faint CVZ stars across sectors {list(sectors)}...")
+    results, archived = [], []
+    for tic, bundle in grouped.items():
+        meta = bundle["meta"]
+        if only_mk_dwarfs:
+            rad, teff = meta.get("rad"), meta.get("teff")
+            if (rad is None or rad > max_rad) and (teff is None or teff > 5200):
+                continue
+        stitched = lk.LightCurveCollection(bundle["lcs"]).stitch() if len(bundle["lcs"]) > 1 else bundle["lcs"][0]
+        primary_sec = bundle["sectors"][len(bundle["sectors"]) // 2]
+        cand, arch = _vet_single_lightcurve(
+            tic, primary_sec, stitched, meta, model,
+            cnn_threshold=cnn_threshold, max_noise=max_noise, run_triceratops=run_triceratops,
+        )
+        if cand:
+            # Verify candidate on a 2nd sector pixel cutout too so single-sector glitches never pass
+            if len(bundle["sectors"]) > 1 and (str(tic).isdigit() or (meta.get("ra") is not None and meta.get("dec") is not None)):
+                sec2 = next(s for s in bundle["sectors"] if s != primary_sec)
+                neb2 = check_centroid_shift(
+                    tic, sec2, cand["bls_period"], cand["bls_t0"], cand["bls_duration"],
+                    ra=meta.get("ra"), dec=meta.get("dec"),
+                )
+                if neb2 and neb2.get("is_neb"):
+                    print(f"TIC {tic}: rejected by 2nd-sector (S{sec2}) NEB check ({neb2['diff_peak_offset_px']:.2f}px)")
+                    arch_neb = _archive_record(
+                        tic, sec2, meta, "neb_offset",
+                        bls_res={"period": cand["bls_period"], "snr": cand["bls_snr"]},
+                        cnn_score=cand["cnn_score"], centroid_res=neb2,
+                    )
+                    archived.append(arch_neb)
+                    _append_dedup_csv("archived_phenomena.csv", [arch_neb])
+                    continue
+            cand["n_sectors"] = len(bundle["sectors"])
             results.append(cand)
             _append_dedup_csv("vetted_candidates.csv", [cand])
         elif arch:
