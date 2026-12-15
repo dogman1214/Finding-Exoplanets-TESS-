@@ -81,7 +81,7 @@ def lookup_tic_patch_metadata(ra_deg, dec_deg, radius_deg=0.35):
     return info
 
 
-def fetch_tglc_patch(center_target="TIC 137728956", sector_num=21, cache_dir=".tglc_cache", min_tmag=13.5, max_tmag=16.0, max_stars=300):
+def fetch_tglc_patch(center_target="TIC 137728956", sector_num=21, cache_dir=".tglc_cache", min_tmag=13.5, max_tmag=16.0, max_stars=300, size=50):
     """Run one TGLC patch (get_all_lc=True) to extract faint Tmag 13.5-16 stars directly from FFIs."""
     from astroquery.mast import Catalogs
     from tglc.quick_lc import tglc_lc
@@ -94,7 +94,7 @@ def fetch_tglc_patch(center_target="TIC 137728956", sector_num=21, cache_dir=".t
         tglc_lc(
             target=str(center_target),
             local_directory=str(out_dir),
-            size=50,
+            size=size,
             save_aper=False,
             get_all_lc=True,
             first_sector_only=True,

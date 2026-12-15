@@ -44,7 +44,11 @@ A Python + TensorFlow pipeline built to search for transiting exoplanet candidat
    - Splits strictly by unique `TIC ID` (`GroupShuffleSplit`, 70/15/15 train/val/test) so no star ever leaks across splits.
    - Logs ROC-AUC, PR-AUC, confusion matrix, and per-source breakdown (`real_planet`, `real_toi_pc`, `injected_real_bg`, `real_eb`, `real_toi_fp`, `real_bg_bls`).
 
-5. **Candidate Screening & Archiving (`find_undiscovered_candidates.py`)**
+5. **Injection-Recovery & Blind Validation (`benchmark_recovery.py`, `faint_benchmark_holdout.json`)**
+   - Keeps 15 confirmed faint TESS planets (`Tmag 13.5–14.0`) locked out of `vetting_dataset.npz` for blind recall testing.
+   - Injects synthetic `batman` transits across `0.4%–4.0%` depths into unseen `13.5 < Tmag <= 16.0` `TGLC` light curves to plot BLS vs. physical-gate vs. CNN completeness (`recovery_completeness.png`).
+
+6. **Candidate Screening & Archiving (`find_undiscovered_candidates.py`)**
    - `screen_tglc_patch()`: Extracts all faint stars (`13.5 < Tmag <= 16.0`) in a sky patch directly from TESS Full-Frame Images using Gaia-deblended `tglc` + TIC radius/Teff metadata (with optional `only_mk_dwarfs=True` filtering), reaching stars with no pre-made MAST light curves.
    - `screen_candidates()`: Screens MAST target lists and skips known hosts, TOIs, and Prša+22 EBs.
    - Both routes run BLS -> physical gates -> Dual-View CNN -> pixel difference-image NEB check -> TLS -> TRICERATOPS, saving passing candidates to `vetted_candidates.csv` + diagnostic folded plots (`undiscovered_candidate_TIC_<tic>.png`) and archiving rejected triggers to `archived_phenomena.csv`.
@@ -71,9 +75,12 @@ tf_env\Scripts\python.exe build_vetting_dataset.py
 # 2. Train & evaluate the multi-branch CNN (exoplanet_vetter.keras)
 tf_env\Scripts\python.exe cnn_model.py
 
-# 3a. Scan all faint Gaia/TGLC stars in an FFI sky patch (reaches unsearched 13.5 < Tmag <= 16 stars)
+# 3. Check faint-star completeness vs. transit depth (recovery_completeness.png)
+tf_env\Scripts\python.exe benchmark_recovery.py
+
+# 4a. Scan all faint Gaia/TGLC stars in an FFI sky patch (reaches unsearched 13.5 < Tmag <= 16 stars)
 tf_env\Scripts\python.exe -c "from find_undiscovered_candidates import screen_tglc_patch; screen_tglc_patch(center_target='TIC 137728956', sector=21, only_mk_dwarfs=True)"
 
-# 3b. Or screen a pre-made MAST sector target list
+# 4b. Or screen a pre-made MAST sector target list
 tf_env\Scripts\python.exe -c "from find_undiscovered_candidates import screen_candidates; screen_candidates(sector=21, max_candidates=50, min_tmag=13.5, max_tmag=16.0)"
 ```

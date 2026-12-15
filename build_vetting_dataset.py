@@ -166,8 +166,17 @@ def fetch_eb_and_fp_ephemerides():
     except Exception as e:
         print(f"Warning: VizieR Prsa+22 EB query failed: {e}")
 
-    df = pd.DataFrame(rows).drop_duplicates(subset=["tic"])
-    print(f"Collected {len(df)} unique EB/FP TICs as hard negatives")
+    # Balance TOI FPs and Prsa+22 TESS EBs in the DataFrame instead of letting one dominate head()
+    fp_df = pd.DataFrame([r for r in rows if r["source"] == "real_toi_fp"]).drop_duplicates(subset=["tic"])
+    eb_df = pd.DataFrame([r for r in rows if r["source"] == "real_eb"]).drop_duplicates(subset=["tic"])
+    interleaved = []
+    for i in range(max(len(fp_df), len(eb_df))):
+        if i < len(eb_df):
+            interleaved.append(eb_df.iloc[i])
+        if i < len(fp_df):
+            interleaved.append(fp_df.iloc[i])
+    df = pd.DataFrame(interleaved).drop_duplicates(subset=["tic"]) if interleaved else pd.DataFrame(rows)
+    print(f"Collected {len(df)} unique EB/FP TICs (Prsa+22={len(eb_df)}, TOI_FP={len(fp_df)})")
     return df
 
 
@@ -294,7 +303,7 @@ def _sample_from_lightcurve(tic, time, raw_norm, detrended, meta, period, t0, du
     }
 
 
-def _inject_batman_into_real(tic, lc, meta):
+def _inject_batman_into_real(tic, lc, meta, source_tag="injected_real_bg"):
     """Inject a realistic limb-darkened transit into a real quiet faint TESS light curve."""
     cleaned = lc.remove_nans().remove_outliers(sigma_upper=4, sigma_lower=10)
     if len(cleaned) < 150:
@@ -314,18 +323,21 @@ def _inject_batman_into_real(tic, lc, meta):
     from wotan import flatten as wotan_flatten
 
     baseline = time.max() - time.min()
+    dt = float(np.median(np.diff(time)))
     period = float(np.random.uniform(0.6, min(9.5, baseline * 0.40)))
     t0 = float(time.min() + np.random.uniform(0.1, period))
 
-    # Scale injected transit depth to star's noise floor so it spans SNR ~ 6-30 (detectable, not buried)
+    a_rs = float(np.random.uniform(6.0, 20.0))
+    dur = float(np.clip((period / np.pi) * np.arcsin(np.clip(1.0 / a_rs, 0.01, 0.99)), 0.03, 0.28))
+
+    # Calibrate depth directly from a target SNR in [6.5, 35] so SNR 7-18 faint planets are well-covered
     pre_flat = wotan_flatten(time, raw_norm, method="biweight", window_length=0.75)
     mad = float(median_abs_deviation(pre_flat[np.isfinite(pre_flat)], scale="normal"))
-    min_d = float(np.clip(2.0 * mad, 0.002, 0.02))
-    max_d = float(np.clip(6.0 * mad, min_d + 0.008, 0.055))
-    depth = float(10 ** np.random.uniform(np.log10(min_d), np.log10(max_d)))
+    n_in_est = max((baseline / period) * (dur / max(dt, 0.001)), 6.0)
+    target_snr = float(10 ** np.random.uniform(np.log10(6.5), np.log10(35.0)))
+    depth = float(np.clip(target_snr * mad / np.sqrt(n_in_est), 0.0015, 0.06))
     rp = float(np.sqrt(depth))
     inc = float(np.random.uniform(86.5, 90.0))
-    a_rs = float(np.random.uniform(6.0, 20.0))
 
     params = batman.TransitParams()
     params.t0 = t0
@@ -340,8 +352,6 @@ def _inject_batman_into_real(tic, lc, meta):
 
     m = batman.TransitModel(params, time)
     model_flux = m.light_curve(params)
-
-    dur = float(np.clip((period / np.pi) * np.arcsin(np.clip(1.0 / a_rs, 0.01, 0.99)), 0.03, 0.28))
 
     injected_raw = raw_norm * model_flux
     detrended = wotan_flatten(time, injected_raw, method="biweight", window_length=0.75)
@@ -359,9 +369,9 @@ def _inject_batman_into_real(tic, lc, meta):
         t0=t0,
         duration=dur,
         label=1,
-        source="injected_real_bg",
+        source=source_tag,
         snap_to_bls=False,
-        min_pos_snr=5.0,
+        min_pos_snr=5.5,
     )
 
 
@@ -440,62 +450,116 @@ def _save_npz(samples, output_path):
     )
 
 
+def _load_existing_npz(output_path):
+    d = np.load(output_path, allow_pickle=False)
+    samples = []
+    for i in range(len(d["labels"])):
+        samples.append({
+            "global_view": d["global_view"][i, :, 0],
+            "local_view": d["local_view"][i, :, 0],
+            "odd_even_view": d["odd_even_view"][i],
+            "scalars": d["scalars"][i],
+            "label": int(d["labels"][i]),
+            "tic": str(d["tics"][i]),
+            "source": str(d["sources"][i]),
+        })
+    return samples
+
+
 def build_dataset(
     output_path="vetting_dataset.npz",
-    n_real_pos=100,
-    n_injected_pos=120,
-    n_eb_neg=100,
-    n_bg_neg=120,
+    n_real_pos=140,
+    n_injected_pos=220,
+    n_eb_neg=160,
+    n_bg_neg=180,
     sector=21,
+    resume=True,
 ):
     samples = []
     seen_tics = set()
 
+    if resume and os.path.exists(output_path):
+        samples = _load_existing_npz(output_path)
+        seen_tics.update(s["tic"] for s in samples)
+        print(f"Resumed {len(samples)} existing samples from {output_path}")
+
+    # Never train on our locked blind faint-planet benchmark TICs
+    if os.path.exists("faint_benchmark_holdout.json"):
+        with open("faint_benchmark_holdout.json") as f:
+            holdout_tics = {str(x["tic"]) for x in json.load(f)}
+        seen_tics.update(holdout_tics)
+        print(f"Locked {len(holdout_tics)} blind faint-planet benchmark TICs out of training")
+
     # 1. Real planets & PCs
-    pos_df = fetch_planet_ephemerides()
-    pos_tasks = [
-        {
-            "mode": "ephem", "tic": r["tic"], "period": r["period"],
-            "t0": r["t0"], "duration": r["duration"], "label": 1, "source": r["source"],
-        }
-        for _, r in pos_df.head(n_real_pos * 3).iterrows()
-    ]
-    print(f"Building real positive samples (target={n_real_pos})...")
-    pos_samples = _run_pool_until(pos_tasks, n_real_pos, seen_tics, "real_pos")
-    samples.extend(pos_samples)
-    if samples:
-        _save_npz(samples, output_path)
+    existing_pos = sum(1 for s in samples if s["source"] in ("real_planet", "real_toi_pc"))
+    need_pos = max(0, n_real_pos - existing_pos)
+    if need_pos > 0:
+        pos_df = fetch_planet_ephemerides()
+        pos_df = pos_df[~pos_df["tic"].isin(seen_tics)]
+        pos_tasks = [
+            {
+                "mode": "ephem", "tic": r["tic"], "period": r["period"],
+                "t0": r["t0"], "duration": r["duration"], "label": 1, "source": r["source"],
+            }
+            for _, r in pos_df.head(need_pos * 3).iterrows()
+        ]
+        print(f"Building real positive samples (need={need_pos})...")
+        pos_samples = _run_pool_until(pos_tasks, need_pos, seen_tics, "real_pos")
+        samples.extend(pos_samples)
+        if samples:
+            _save_npz(samples, output_path)
+    else:
+        print(f"Skipping real_pos (already have {existing_pos}/{n_real_pos})")
 
-    # 2. Real EBs & TOI False Positives
-    eb_df = fetch_eb_and_fp_ephemerides()
-    eb_df = eb_df[~eb_df["tic"].isin(seen_tics)]
-    eb_tasks = [
-        {
-            "mode": "ephem", "tic": r["tic"], "period": r["period"],
-            "t0": r["t0"], "duration": r["duration"], "label": 0, "source": r["source"],
-        }
-        for _, r in eb_df.head(n_eb_neg * 3).iterrows()
-    ]
-    print(f"Building real EB/FP samples (target={n_eb_neg})...")
-    eb_samples = _run_pool_until(eb_tasks, n_eb_neg, seen_tics, "real_eb_fp")
-    samples.extend(eb_samples)
-    if samples:
-        _save_npz(samples, output_path)
+    # 2. Real Prsa+22 EBs & TOI False Positives
+    existing_eb = sum(1 for s in samples if s["source"] in ("real_eb", "real_toi_fp"))
+    need_eb = max(0, n_eb_neg - existing_eb)
+    if need_eb > 0:
+        eb_df = fetch_eb_and_fp_ephemerides()
+        eb_df = eb_df[~eb_df["tic"].isin(seen_tics)]
+        eb_tasks = [
+            {
+                "mode": "ephem", "tic": r["tic"], "period": r["period"],
+                "t0": r["t0"], "duration": r["duration"], "label": 0, "source": r["source"],
+            }
+            for _, r in eb_df.head(need_eb * 3).iterrows()
+        ]
+        print(f"Building real EB/FP samples (need={need_eb})...")
+        eb_samples = _run_pool_until(eb_tasks, need_eb, seen_tics, "real_eb_fp")
+        samples.extend(eb_samples)
+        if samples:
+            _save_npz(samples, output_path)
+    else:
+        print(f"Skipping real_eb_fp (already have {existing_eb}/{n_eb_neg})")
 
-    # 3. Real faint Tmag 13.5-16.0 light curves from a single TGLC PSF patch (disjoint halves for neg vs inject)
+    # 3. Real faint Tmag 13.5-16.0 light curves across TGLC patches (sparse + dense fields)
     excluded = fetch_excluded_tic_set() | seen_tics
-    print("Extracting faint (13.5 < Tmag <= 16.0) TGLC PSF light curves from Sector 21 patch...")
-    tglc_stars = [
-        (tic, lc, meta)
-        for tic, lc, meta in fetch_tglc_patch("TIC 137728956", sector_num=sector, min_tmag=13.5, max_tmag=16.0, max_stars=160)
-        if tic not in excluded
-    ]
-    print(f"Got {len(tglc_stars)} clean faint TGLC stars from patch")
+    tglc_stars = []
+    for target_name, sec, sz, cap in [
+        ("TIC 137728956", 21, 50, 160),
+        ("TIC 158393923", 14, 45, 260),
+    ]:
+        print(f"Extracting faint (13.5 < Tmag <= 16.0) TGLC stars around {target_name} (S{sec}, size={sz})...")
+        try:
+            patch = [
+                (tic, lc, meta)
+                for tic, lc, meta in fetch_tglc_patch(target_name, sector_num=sec, min_tmag=13.5, max_tmag=16.0, max_stars=cap, size=sz)
+                if tic not in excluded
+            ]
+            print(f"  -> {len(patch)} clean faint TGLC stars")
+            tglc_stars.extend(patch)
+            excluded.update(t for t, _, _ in patch)
+        except Exception as e:
+            print(f"  Warning: TGLC patch {target_name} failed ({e}); continuing with remaining sources.")
+
+    random.shuffle(tglc_stars)
     t_mid = len(tglc_stars) // 2
-    got_bg = 0
-    for tic, lc, meta in tglc_stars[:t_mid]:
+    got_bg = sum(1 for s in samples if s["source"] in ("real_tglc_bg_bls", "real_bg_bls"))
+    for idx_bg, (tic, lc, meta) in enumerate(tglc_stars[:t_mid], 1):
         if got_bg >= n_bg_neg:
             break
+        if tic in seen_tics:
+            continue
         time, raw_norm, detrended = clean_and_detrend(lc, max_noise=0.12)
         if time is None:
             continue
@@ -508,17 +572,25 @@ def build_dataset(
             seen_tics.add(tic)
             samples.append(s)
             got_bg += 1
+            if got_bg % 20 == 0:
+                print(f"  [tglc_bg] {got_bg}/{n_bg_neg} (checked {idx_bg}/{t_mid})")
 
-    got_inj = 0
-    for tic, lc, meta in tglc_stars[t_mid:]:
+    got_inj = sum(1 for s in samples if s["source"] in ("injected_tglc", "injected_real_bg"))
+    for idx_inj, (tic, lc, meta) in enumerate(tglc_stars[t_mid:], 1):
         if got_inj >= n_injected_pos:
             break
-        s = _inject_batman_into_real(tic, lc, meta)
+        if tic in seen_tics:
+            continue
+        s = _inject_batman_into_real(tic, lc, meta, source_tag="injected_tglc")
         if s is not None:
             seen_tics.add(tic)
             samples.append(s)
             got_inj += 1
-    print(f"From TGLC patch -> bg_neg={got_bg}, injected_pos={got_inj}")
+            if got_inj % 20 == 0:
+                print(f"  [tglc_inj] {got_inj}/{n_injected_pos} (checked {idx_inj}/{len(tglc_stars) - t_mid})")
+    print(f"After TGLC patches -> bg_neg={got_bg}/{n_bg_neg}, injected={got_inj}/{n_injected_pos}")
+    if samples:
+        _save_npz(samples, output_path)
 
     # 4. Top up remaining bg_neg / injected_pos from MAST Sector 21 faint stars (Tmag >= 12.5)
     rem_bg = max(0, n_bg_neg - got_bg)
@@ -547,7 +619,7 @@ def build_dataset(
         raise RuntimeError("No samples collected.")
 
     _save_npz(samples, output_path)
-    print(f"Saved {len(samples)} total samples across {len(seen_tics)} unique TICs -> {output_path}")
+    print(f"Saved {len(samples)} total samples -> {output_path}")
 
 
 if __name__ == "__main__":

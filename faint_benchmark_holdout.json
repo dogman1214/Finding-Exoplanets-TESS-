@@ -1,0 +1,107 @@
+[
+  {
+    "tic": "95057860",
+    "pl_name": "TOI-4201 b",
+    "pl_orbper": 3.5819194,
+    "pl_trandep": 3.685,
+    "sy_tmag": 13.5011
+  },
+  {
+    "tic": "8348911",
+    "pl_name": "TOI-2266 b",
+    "pl_orbper": 2.326318,
+    "pl_trandep": 0.41536144,
+    "sy_tmag": 13.5042
+  },
+  {
+    "tic": "387690507",
+    "pl_name": "TOI-530 b",
+    "pl_orbper": 6.387597,
+    "pl_trandep": 2.3994296,
+    "sy_tmag": 13.5287
+  },
+  {
+    "tic": "419411415",
+    "pl_name": "TOI-5205 b",
+    "pl_orbper": 1.630757,
+    "pl_trandep": 6.805,
+    "sy_tmag": 13.6136
+  },
+  {
+    "tic": "459762279",
+    "pl_name": "TOI-5573 b",
+    "pl_orbper": 8.79758977,
+    "pl_trandep": 2.309,
+    "sy_tmag": 13.6281
+  },
+  {
+    "tic": "424196109",
+    "pl_name": "TOI-5007 b",
+    "pl_orbper": 2.543371,
+    "pl_trandep": 2.13,
+    "sy_tmag": 13.6366
+  },
+  {
+    "tic": "201177276",
+    "pl_name": "TOI-2379 b",
+    "pl_orbper": 5.4693827,
+    "pl_trandep": 3.2411856,
+    "sy_tmag": 13.6521
+  },
+  {
+    "tic": "192833836",
+    "pl_name": "TOI-7384 b",
+    "pl_orbper": 6.2340258,
+    "pl_trandep": 1.38993556,
+    "sy_tmag": 13.694
+  },
+  {
+    "tic": "161687211",
+    "pl_name": "TOI-7394 B b",
+    "pl_orbper": 1.252995,
+    "pl_trandep": 3.18528076,
+    "sy_tmag": 13.7088
+  },
+  {
+    "tic": "308120029",
+    "pl_name": "TOI-6330 b",
+    "pl_orbper": 6.8500246,
+    "pl_trandep": 3.3133,
+    "sy_tmag": 13.7853
+  },
+  {
+    "tic": "26054627",
+    "pl_name": "TOI-5349 b",
+    "pl_orbper": 3.317921,
+    "pl_trandep": 2.501,
+    "sy_tmag": 13.8117
+  },
+  {
+    "tic": "18885659",
+    "pl_name": "TOI-7189 b",
+    "pl_orbper": 2.89055,
+    "pl_trandep": 3.6105,
+    "sy_tmag": 13.8273
+  },
+  {
+    "tic": "470381900",
+    "pl_name": "TOI-1696 b",
+    "pl_orbper": 2.500311,
+    "pl_trandep": 1.25793505,
+    "sy_tmag": 13.9664
+  },
+  {
+    "tic": "250111245",
+    "pl_name": "TOI-5293 A b",
+    "pl_orbper": 2.930289,
+    "pl_trandep": 5.083,
+    "sy_tmag": 13.9766
+  },
+  {
+    "tic": "275717567",
+    "pl_name": "TOI-7265 B b",
+    "pl_orbper": 4.17232,
+    "pl_trandep": 4.6257,
+    "sy_tmag": 14.0157
+  }
+]
