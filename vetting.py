@@ -175,21 +175,31 @@ def compute_vetting_metrics(
     }
 
 
-def check_centroid_shift(tic_id, sector, period, t0, duration):
+def check_centroid_shift(tic_id, sector, period, t0, duration, ra=None, dec=None):
     """
     Pixel-level difference-image & centroid check against Nearby Eclipsing Binaries (NEBs).
     Uses SPOC TPF when available, otherwise falls back to an 11x11 TESScut FFI cutout
-    (critical for faint Tmag > 13.5 stars).
+    (critical for faint Tmag > 13.5 stars, including Gaia-only targets by RA/Dec).
     """
     import lightkurve as lk
+    from astropy.coordinates import SkyCoord
+    import astropy.units as u
 
     try:
         tpf = None
-        tpf_search = lk.search_targetpixelfile(f"TIC {tic_id}", sector=sector, author=("SPOC", "TESS-SPOC"))
-        if len(tpf_search) > 0:
-            tpf = tpf_search[0].download()
-        else:
-            cut_search = lk.search_tesscut(f"TIC {tic_id}", sector=sector)
+        is_numeric_tic = str(tic_id).strip().isdigit()
+        if is_numeric_tic:
+            tpf_search = lk.search_targetpixelfile(f"TIC {tic_id}", sector=sector, author=("SPOC", "TESS-SPOC"))
+            if len(tpf_search) > 0:
+                tpf = tpf_search[0].download()
+
+        if tpf is None:
+            if is_numeric_tic:
+                cut_search = lk.search_tesscut(f"TIC {tic_id}", sector=sector)
+            elif ra is not None and dec is not None:
+                cut_search = lk.search_tesscut(SkyCoord(float(ra), float(dec), unit=u.deg), sector=sector)
+            else:
+                cut_search = []
             if len(cut_search) > 0:
                 tpf = cut_search[0].download(cutout_size=11)
 

@@ -7,7 +7,7 @@ from scipy.stats import median_abs_deviation
 from wotan import flatten as wotan_flatten
 
 
-def fetch_tglc_lightcurve(tic_id, sector_num=21, cache_dir=".tglc_cache"):
+def fetch_tglc_lightcurve(tic_id, sector_num=21, cache_dir=".tglc_cache", size=35):
     """Extract a PSF-deblended light curve via TGLC (handles crowded faint stars down to Tmag=16)."""
     from tglc.quick_lc import tglc_lc
 
@@ -19,7 +19,7 @@ def fetch_tglc_lightcurve(tic_id, sector_num=21, cache_dir=".tglc_cache"):
         tglc_lc(
             target=f"TIC {tic_id}",
             local_directory=str(out_dir),
-            size=50,
+            size=size,
             save_aper=False,
             get_all_lc=False,
             first_sector_only=True,
@@ -49,6 +49,8 @@ def fetch_tglc_lightcurve(tic_id, sector_num=21, cache_dir=".tglc_cache"):
         "tmag": _safe_float(hdr.get("TESSMAG")),
         "rad": _safe_float(hdr.get("RADIUS")),
         "teff": _safe_float(hdr.get("TEFF")),
+        "ra": _safe_float(hdr.get("RA_OBJ")),
+        "dec": _safe_float(hdr.get("DEC_OBJ")),
         "sector": hdr.get("SECTOR", sector_num),
         "author": "TGLC_PSF",
     }
@@ -129,6 +131,8 @@ def fetch_tglc_patch(center_target="TIC 137728956", sector_num=21, cache_dir=".t
                     "tmag": tmag,
                     "rad": rad,
                     "teff": teff,
+                    "ra": _safe_float(hdr.get("RA_OBJ")),
+                    "dec": _safe_float(hdr.get("DEC_OBJ")),
                     "sector": hdr.get("SECTOR", sector_num),
                     "author": "TGLC_PSF",
                 }))
@@ -166,12 +170,30 @@ def fetch_lightcurve(tic_id, sector_num=None, prefer_tglc=False, allow_tglc=Fals
         search_query = lk.search_lightcurve(f"TIC {tic_id}", author=authors)
 
     if search_query is None or len(search_query) == 0:
-        if allow_tglc and sector_num is not None:
-            try:
+        if not allow_tglc:
+            return None, {}
+        try:
+            if sector_num is not None:
                 return fetch_tglc_lightcurve(tic_id, sector_num=sector_num)
-            except Exception:
+            from astroquery.mast import Tesscut
+            sec_tab = Tesscut.get_sectors(objectname=f"TIC {tic_id}")
+            avail = [int(s) for s in sec_tab["sector"]] if len(sec_tab) > 0 else []
+            if not avail:
                 return None, {}
-        return None, {}
+            target_secs = avail[:3] if stitch_sectors else avail[:1]
+            lcs, last_meta = [], {}
+            for s in target_secs:
+                lc_s, meta_s = fetch_tglc_lightcurve(tic_id, sector_num=s)
+                if lc_s is not None:
+                    lcs.append(lc_s.normalize())
+                    last_meta = meta_s
+            if not lcs:
+                return None, {}
+            stitched = lk.LightCurveCollection(lcs).stitch() if len(lcs) > 1 else lcs[0]
+            last_meta["sector"] = target_secs[0]
+            return stitched, last_meta
+        except Exception:
+            return None, {}
 
     if stitch_sectors and sector_num is None and len(search_query) > 1:
         # Stitch multiple sectors for CVZ / multi-sector targets (boosts SNR by ~sqrt(N_sectors))

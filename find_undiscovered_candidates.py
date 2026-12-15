@@ -229,6 +229,8 @@ def _archive_record(tic, sector, meta, reason, bls_res=None, metrics=None, cnn_s
         "tmag": meta.get("tmag"),
         "rad": meta.get("rad"),
         "teff": meta.get("teff"),
+        "ra": meta.get("ra"),
+        "dec": meta.get("dec"),
         "period": bls_res["period"] if bls_res else None,
         "depth": metrics["depth"] if metrics else None,
         "bls_snr": metrics["transit_snr"] if metrics else (bls_res["snr"] if bls_res else None),
@@ -330,8 +332,9 @@ def _vet_single_lightcurve(tic, sector, lc, meta, model, cnn_threshold=0.75, max
         return None, _archive_record(tic, sector, meta, "below_cnn_threshold", bls_res=bls_res, metrics=metrics, cnn_score=cnn_score)
 
     centroid_res = None
-    if str(tic).isdigit():
-        centroid_res = check_centroid_shift(tic, sector, bls_res["period"], bls_res["t0"], bls_res["duration"])
+    ra, dec = meta.get("ra"), meta.get("dec")
+    if str(tic).isdigit() or (ra is not None and dec is not None):
+        centroid_res = check_centroid_shift(tic, sector, bls_res["period"], bls_res["t0"], bls_res["duration"], ra=ra, dec=dec)
         if centroid_res and centroid_res.get("is_neb"):
             print(f"TIC {tic}: archived as Nearby Eclipsing Binary (diff_peak={centroid_res['diff_peak_offset_px']:.2f}px)")
             return None, _archive_record(tic, sector, meta, "neb_offset", bls_res=bls_res, metrics=metrics, cnn_score=cnn_score, centroid_res=centroid_res)
@@ -343,10 +346,23 @@ def _vet_single_lightcurve(tic, sector, lc, meta, model, cnn_threshold=0.75, max
         print(f"  TLS warning on TIC {tic}: {e}")
 
     tric_res = None
-    if run_triceratops and str(tic).isdigit():
+    tric_id = str(tic) if str(tic).isdigit() else None
+    if not tric_id and ra is not None and dec is not None:
+        try:
+            from astropy.coordinates import SkyCoord
+            import astropy.units as u
+            near = Catalogs.query_region(SkyCoord(float(ra), float(dec), unit=u.deg), radius=5 * u.arcsec, catalog="Tic")
+            if len(near) > 0:
+                cand_id = str(near[0]["ID"]).strip()
+                if cand_id.isdigit():
+                    tric_id = cand_id
+        except Exception:
+            pass
+
+    if run_triceratops and tric_id:
         try:
             tric_res = run_triceratops_vetting(
-                tic, [sector], time, detrended,
+                tric_id, [sector], time, detrended,
                 bls_res["period"], bls_res["t0"], metrics["depth"],
             )
         except Exception as e:
@@ -367,6 +383,8 @@ def _vet_single_lightcurve(tic, sector, lc, meta, model, cnn_threshold=0.75, max
         "tmag": tmag,
         "rad": meta.get("rad"),
         "teff": meta.get("teff"),
+        "ra": ra,
+        "dec": dec,
         "author": meta.get("author"),
         "cnn_score": cnn_score,
         "bls_period": bls_res["period"],
@@ -525,5 +543,105 @@ def screen_candidates(
     return results, archived
 
 
+def screen_gaia_dr4_mk_dwarfs(
+    ra_deg=270.0,
+    dec_deg=66.5,
+    radius_deg=5.0,
+    min_gmag=13.8,
+    max_gmag=15.8,
+    min_bp_rp=1.80,
+    min_gal_lat=18.0,
+    max_targets=25,
+    stitch_sectors=False,
+    cnn_threshold=0.70,
+    max_noise=0.12,
+    run_triceratops=True,
+):
+    """
+    Query Gaia DR4 for clean, off-plane, nearby faint M/K-dwarfs (e.g. in the Northern or Southern CVZ)
+    and vet stitched multi-sector TGLC light curves for undiscovered transits and anomalies.
+    """
+    from astroquery.gaia import Gaia
+    from astropy.coordinates import SkyCoord
+    import astropy.units as u
+
+    model_path = "exoplanet_vetter.keras"
+    if not os.path.exists(model_path):
+        print(f"Error: {model_path} not found. Run cnn_model.py first.", file=sys.stderr)
+        sys.exit(1)
+
+    model = tf.keras.models.load_model(model_path)
+    excluded = fetch_known_systems(exclude_ebs=True)
+    if os.path.exists("vetting_dataset.npz"):
+        excluded.update(str(t) for t in np.load("vetting_dataset.npz")["tics"])
+
+    q = f"""
+        SELECT TOP {int(max_targets * 3)}
+            source_id, ra, dec, b, ecl_lat, phot_g_mean_mag, bp_rp, parallax, ruwe
+        FROM gaiadr4.gaia_source
+        WHERE CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {float(ra_deg)}, {float(dec_deg)}, {float(radius_deg)})) = 1
+          AND abs(b) >= {float(min_gal_lat)}
+          AND phot_g_mean_mag BETWEEN {float(min_gmag)} AND {float(max_gmag)}
+          AND bp_rp >= {float(min_bp_rp)}
+          AND parallax BETWEEN 5.0 AND 50.0
+          AND ruwe < 1.25
+    """
+    print(f"Querying Gaia DR4 around ({ra_deg}, {dec_deg}) r={radius_deg}deg for faint M/K-dwarfs...")
+    rows = Gaia.launch_job(q).get_results()
+    print(f"Gaia DR4 returned {len(rows)} clean faint M/K-dwarfs")
+
+    results, archived = [], []
+    checked = 0
+    for row in rows:
+        if checked >= max_targets:
+            break
+        ra, dec = float(row["ra"]), float(row["dec"])
+        try:
+            near = Catalogs.query_region(SkyCoord(ra, dec, unit=u.deg), radius=5 * u.arcsec, catalog="Tic")
+            if len(near) == 0:
+                continue
+            tic = str(near[0]["ID"]).strip()
+            tmag = float(near[0]["Tmag"]) if np.isfinite(near[0]["Tmag"]) else float(row["phot_g_mean_mag"])
+            rad = float(near[0]["rad"]) if np.isfinite(near[0]["rad"]) else None
+            teff = float(near[0]["Teff"]) if np.isfinite(near[0]["Teff"]) else None
+        except Exception:
+            continue
+
+        if not tic.isdigit() or tic in excluded:
+            continue
+        if not (13.4 <= tmag <= 16.2):
+            continue
+        if rad is not None and rad > 0.75:
+            continue
+
+        checked += 1
+        dist_pc = 1000.0 / float(row["parallax"])
+        print(f"[{checked}/{max_targets}] TIC {tic} (G={float(row['phot_g_mean_mag']):.2f}, Tmag={tmag:.2f}, d={dist_pc:.0f}pc, bp_rp={float(row['bp_rp']):.2f})...")
+        lc, meta = fetch_lightcurve(tic, stitch_sectors=stitch_sectors, allow_tglc=True)
+        if lc is None:
+            continue
+        meta.setdefault("tmag", tmag)
+        if meta.get("rad") is None:
+            meta["rad"] = rad
+        if meta.get("teff") is None:
+            meta["teff"] = teff
+        meta["ra"], meta["dec"] = ra, dec
+        sector = int(meta.get("sector") or 14)
+
+        cand, arch = _vet_single_lightcurve(
+            tic, sector, lc, meta, model,
+            cnn_threshold=cnn_threshold, max_noise=max_noise, run_triceratops=run_triceratops,
+        )
+        if cand:
+            results.append(cand)
+            _append_dedup_csv("vetted_candidates.csv", [cand])
+        elif arch:
+            archived.append(arch)
+            _append_dedup_csv("archived_phenomena.csv", [arch])
+
+    _write_outputs(results, archived)
+    return results, archived
+
+
 if __name__ == "__main__":
-    print("Ready. Use screen_tglc_patch(...) for unsearched Gaia/TGLC faint stars, or screen_candidates(...) for MAST targets.")
+    print("Ready. Use screen_gaia_dr4_mk_dwarfs(...) for off-plane Gaia DR4 M-dwarfs, screen_tglc_patch(...) for FFI patches, or screen_candidates(...) for MAST targets.")
