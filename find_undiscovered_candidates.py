@@ -562,7 +562,7 @@ def screen_tglc_patch(
     cnn_threshold=0.72,
     max_noise=0.12,
     run_triceratops=True,
-    size=50,
+    size=45,
 ):
     """
     Scan ALL faint stars (13.5 < Tmag <= 16.0) in a sky patch using Gaia-deblended TGLC
@@ -611,7 +611,7 @@ def screen_cvz_tglc_patch(
     cnn_threshold=0.72,
     max_noise=0.12,
     run_triceratops=True,
-    size=50,
+    size=45,
 ):
     """
     Stack multiple TESS sectors across a Continuous Viewing Zone (CVZ) TGLC patch (~81 days for 3 sectors)
