@@ -408,7 +408,8 @@ def _append_dedup_csv(path, new_rows):
     new_df = pd.DataFrame(new_rows)
     if os.path.exists(path):
         old_df = pd.read_csv(path)
-        combined = pd.concat([old_df, new_df], ignore_index=True)
+        frames = [df.dropna(axis=1, how="all") for df in (old_df, new_df) if not df.dropna(axis=1, how="all").empty]
+        combined = pd.concat(frames, ignore_index=True) if frames else new_df
     else:
         combined = new_df
     combined["tic"] = combined["tic"].astype(str)
@@ -547,8 +548,8 @@ def screen_gaia_dr4_mk_dwarfs(
     ra_deg=270.0,
     dec_deg=66.5,
     radius_deg=5.0,
-    min_gmag=13.8,
-    max_gmag=15.8,
+    min_gmag=15.0,
+    max_gmag=17.2,
     min_bp_rp=1.80,
     min_gal_lat=18.0,
     max_targets=25,
