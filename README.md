@@ -49,7 +49,8 @@ A Python + TensorFlow pipeline built to search for transiting exoplanet candidat
    - Injects synthetic `batman` transits across `0.4%–4.0%` depths into unseen `13.5 < Tmag <= 16.0` `TGLC` light curves to plot BLS vs. physical-gate vs. CNN completeness (`recovery_completeness.png`).
 
 6. **Candidate Screening & Archiving (`find_undiscovered_candidates.py`)**
-   - `screen_gaia_dr4_mk_dwarfs()`: Queries ESA `gaiadr4.gaia_source` for clean (`ruwe < 1.25`), nearby (`< 200 pc`), off-galactic-plane (`|b| >= 18 deg`) faint M/K-dwarfs (`G = 13.8–15.8`, `bp_rp >= 1.80`) inside TESS Continuous Viewing Zones and vets their `TGLC` light curves.
+   - `screen_cvz_tglc_patch()`: Stacks multi-sector `TGLC` FFI patches (e.g. `sectors=(20, 21, 22)`) across Continuous Viewing Zones for `~81`-day light curves with 2-sector NEB verification.
+   - `screen_gaia_dr4_mk_dwarfs()`: Queries ESA `gaiadr4.gaia_source` for clean (`ruwe < 1.25`), nearby (`< 200 pc`), off-galactic-plane (`|b| >= 18 deg`) faint M/K-dwarfs (`G = 15.0–17.2`, `bp_rp >= 1.80`) inside TESS Continuous Viewing Zones and vets their `TGLC` light curves.
    - `screen_tglc_patch()`: Extracts all faint stars (`13.5 < Tmag <= 16.0`) in a sky patch directly from TESS Full-Frame Images using Gaia-deblended `tglc` + TIC radius/Teff metadata (with optional `only_mk_dwarfs=True` filtering), reaching stars with no pre-made MAST light curves.
    - `screen_candidates()`: Screens MAST target lists and skips known hosts, TOIs, CTOIs, and Prša+22 EBs.
    - All routes run BLS -> physical gates -> Dual-View CNN -> pixel difference-image NEB check (by TIC ID or `(RA, Dec)`) -> TLS -> TRICERATOPS, saving passing candidates to `vetted_candidates.csv` + diagnostic folded plots (`undiscovered_candidate_TIC_<tic>.png`) and appending all rejected triggers/anomalies (with physical `speculation` notes) to `archived_phenomena.csv`.
@@ -79,7 +80,10 @@ tf_env\Scripts\python.exe cnn_model.py
 # 3. Check faint-star completeness vs. transit depth (recovery_completeness.png)
 tf_env\Scripts\python.exe benchmark_recovery.py
 
-# 4a. Scan clean, off-plane Gaia DR4 faint M/K-dwarfs (highest planet SNR)
+# 4a. Stack 3 Continuous Viewing Zone TGLC sectors across an off-plane patch
+tf_env\Scripts\python.exe -c "from find_undiscovered_candidates import screen_cvz_tglc_patch; screen_cvz_tglc_patch(center_target='TIC 229738761', sectors=(20, 21, 22))"
+
+# 4b. Scan clean, off-plane Gaia DR4 faint M/K-dwarfs (highest planet SNR)
 tf_env\Scripts\python.exe -c "from find_undiscovered_candidates import screen_gaia_dr4_mk_dwarfs; screen_gaia_dr4_mk_dwarfs(ra_deg=270.0, dec_deg=66.5, max_targets=15)"
 
 # 4b. Or scan all faint Gaia/TGLC stars in an FFI sky patch (reaches unsearched 13.5 < Tmag <= 16 stars)
