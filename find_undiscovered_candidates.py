@@ -26,8 +26,8 @@ from vetting import (
 )
 
 
-def fetch_known_systems(exclude_ebs=True):
-    """Grab confirmed hosts, TOIs, and optionally known TESS EBs so we don't re-flag known stuff."""
+def fetch_known_systems(exclude_ebs=True, exclude_ctois=True):
+    """Grab confirmed hosts, TOIs, CTOIs, and optionally known TESS EBs so we don't re-flag known stuff."""
     print("Fetching known systems to skip...")
     excluded = set()
 
@@ -47,6 +47,22 @@ def fetch_known_systems(exclude_ebs=True):
             print(f"  {label}: {len(df)} rows")
         except Exception as e:
             print(f"  Warning: {label} query failed: {e}")
+
+    if exclude_ctois:
+        try:
+            url = "https://exofop.ipac.caltech.edu/tess/download_ctoi.php?output=csv"
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=60) as r:
+                df = pd.read_csv(io.StringIO(r.read().decode("utf-8")))
+                tic_col = next((c for c in df.columns if "tic" in c.lower()), None)
+                if tic_col:
+                    for val in df[tic_col].dropna().unique():
+                        s = str(val).replace("TIC", "").split(".")[0].strip()
+                        if s.isdigit():
+                            excluded.add(s)
+                    print(f"  ExoFOP CTOIs: {len(df)} rows")
+        except Exception as e:
+            print(f"  Warning: ExoFOP CTOI query failed: {e}")
 
     if exclude_ebs:
         try:
@@ -160,9 +176,79 @@ def _tag_phenomenon(reason):
         return "eb_candidate"
     if reason == "rotation_spot_harmonic":
         return "rotational_variable"
-    if reason == "neb_offset":
-        return "neb_offset"
+    if reason in ("neb_offset", "triceratops_fp"):
+        return reason
+    if reason in ("flare_burst", "extreme_variability", "strong_rotation"):
+        return reason
     return "other_anomaly"
+
+
+def _archive_record(tic, sector, meta, reason, bls_res=None, metrics=None, cnn_score=None, flare_sigma=None, centroid_res=None, tric_res=None):
+    return {
+        "tic": tic,
+        "sector": sector,
+        "tmag": meta.get("tmag"),
+        "rad": meta.get("rad"),
+        "teff": meta.get("teff"),
+        "period": bls_res["period"] if bls_res else None,
+        "depth": metrics["depth"] if metrics else None,
+        "bls_snr": metrics["transit_snr"] if metrics else (bls_res["snr"] if bls_res else None),
+        "odd_even_sigma": metrics["odd_even_sigma"] if metrics else None,
+        "secondary_snr": metrics["secondary_snr"] if metrics else None,
+        "rot_period": metrics["rot_period"] if metrics else None,
+        "ls_power": metrics["ls_power"] if metrics else None,
+        "oot_wave_ratio": metrics["oot_wave_ratio"] if metrics else None,
+        "implied_rjup": metrics["implied_rjup"] if metrics else None,
+        "flare_sigma": flare_sigma,
+        "cnn_score": cnn_score,
+        "diff_peak_offset_px": centroid_res["diff_peak_offset_px"] if centroid_res else None,
+        "fpp": tric_res["FPP"] if tric_res else None,
+        "nfpp": tric_res["NFPP"] if tric_res else None,
+        "rejection_reason": reason,
+        "phenomenon_tag": _tag_phenomenon(reason),
+    }
+
+
+def _check_non_transit_phenomena(tic, sector, lc, meta, time_det=None, raw_norm=None, detrended=None, bls_res=None):
+    """Catch strong flares, rotational variables, and extreme variables even when BLS doesn't trigger."""
+    from astropy.timeseries import LombScargle
+    from scipy.stats import median_abs_deviation
+
+    if time_det is None or raw_norm is None or detrended is None:
+        cleaned = lc.remove_nans()
+        if len(cleaned) < 120:
+            return None
+        t = np.asarray(cleaned.time.value, dtype=np.float64)
+        f = np.asarray(cleaned.flux.value, dtype=np.float64)
+        med = np.median(f)
+        if med <= 0 or not np.isfinite(med):
+            return None
+        f = f / med
+        mad = float(median_abs_deviation(f, scale="normal"))
+        if mad > 0.04:
+            return _archive_record(tic, sector, meta, "extreme_variability", flare_sigma=mad)
+        return None
+
+    mad = float(median_abs_deviation(detrended, scale="normal"))
+    max_pos_sigma = float(np.max((detrended - 1.0) / max(mad, 1e-6)))
+    n_burst = int(np.sum((detrended - 1.0) > 5.0 * max(mad, 1e-6)))
+    if max_pos_sigma >= 6.5 and n_burst >= 2:
+        return _archive_record(tic, sector, meta, "flare_burst", bls_res=bls_res, flare_sigma=max_pos_sigma)
+
+    ls = LombScargle(time_det, raw_norm)
+    min_f = 1.0 / max(2.0, (time_det.max() - time_det.min()) * 0.9)
+    freq, power = ls.autopower(minimum_frequency=min_f, maximum_frequency=1.0 / 0.3, samples_per_peak=5)
+    best_idx = int(np.argmax(power))
+    ls_power = float(power[best_idx])
+    if ls_power >= 0.30:
+        fake_met = {
+            "depth": None, "transit_snr": bls_res["snr"] if bls_res else None,
+            "odd_even_sigma": None, "secondary_snr": None,
+            "rot_period": float(1.0 / freq[best_idx]), "ls_power": ls_power,
+            "oot_wave_ratio": None, "implied_rjup": None,
+        }
+        return _archive_record(tic, sector, meta, "strong_rotation", bls_res=bls_res, metrics=fake_met, flare_sigma=max_pos_sigma)
+    return None
 
 
 def _vet_single_lightcurve(tic, sector, lc, meta, model, cnn_threshold=0.75, max_noise=0.12, run_triceratops=True):
@@ -170,11 +256,11 @@ def _vet_single_lightcurve(tic, sector, lc, meta, model, cnn_threshold=0.75, max
     tmag = meta.get("tmag")
     time, raw_norm, detrended = clean_and_detrend(lc, max_noise=max_noise)
     if time is None:
-        return None, None
+        return None, _check_non_transit_phenomena(tic, sector, lc, meta)
 
     bls_res = run_bls_search(time, detrended)
     if bls_res["snr"] < 5.0:
-        return None, None
+        return None, _check_non_transit_phenomena(tic, sector, lc, meta, time, raw_norm, detrended, bls_res)
 
     metrics = compute_vetting_metrics(
         time, raw_norm, detrended,
@@ -185,13 +271,7 @@ def _vet_single_lightcurve(tic, sector, lc, meta, model, cnn_threshold=0.75, max
     ok, reason = passes_hard_vetting(metrics)
     if not ok:
         print(f"TIC {tic}: archived as {_tag_phenomenon(reason)} ({reason})")
-        return None, {
-            "tic": tic, "sector": sector, "tmag": tmag,
-            "period": bls_res["period"], "depth": metrics["depth"],
-            "bls_snr": metrics["transit_snr"], "odd_even_sigma": metrics["odd_even_sigma"],
-            "secondary_snr": metrics["secondary_snr"], "rot_period": metrics["rot_period"],
-            "cnn_score": None, "rejection_reason": reason, "phenomenon_tag": _tag_phenomenon(reason),
-        }
+        return None, _archive_record(tic, sector, meta, reason, bls_res=bls_res, metrics=metrics)
 
     views = build_folded_views(time, detrended, bls_res["period"], bls_res["t0"], bls_res["duration"])
     model_inputs = {
@@ -204,26 +284,14 @@ def _vet_single_lightcurve(tic, sector, lc, meta, model, cnn_threshold=0.75, max
     print(f"TIC {tic} (Tmag={tmag}): BLS_SNR={bls_res['snr']:.1f}, P={bls_res['period']:.4f}d, CNN={cnn_score:.3f}")
 
     if cnn_score < cnn_threshold:
-        return None, {
-            "tic": tic, "sector": sector, "tmag": tmag,
-            "period": bls_res["period"], "depth": metrics["depth"],
-            "bls_snr": metrics["transit_snr"], "odd_even_sigma": metrics["odd_even_sigma"],
-            "secondary_snr": metrics["secondary_snr"], "rot_period": metrics["rot_period"],
-            "cnn_score": cnn_score, "rejection_reason": "below_cnn_threshold", "phenomenon_tag": "low_cnn_anomaly",
-        }
+        return None, _archive_record(tic, sector, meta, "below_cnn_threshold", bls_res=bls_res, metrics=metrics, cnn_score=cnn_score)
 
     centroid_res = None
     if str(tic).isdigit():
         centroid_res = check_centroid_shift(tic, sector, bls_res["period"], bls_res["t0"], bls_res["duration"])
         if centroid_res and centroid_res.get("is_neb"):
             print(f"TIC {tic}: archived as Nearby Eclipsing Binary (diff_peak={centroid_res['diff_peak_offset_px']:.2f}px)")
-            return None, {
-                "tic": tic, "sector": sector, "tmag": tmag,
-                "period": bls_res["period"], "depth": metrics["depth"],
-                "bls_snr": metrics["transit_snr"], "odd_even_sigma": metrics["odd_even_sigma"],
-                "secondary_snr": metrics["secondary_snr"], "rot_period": metrics["rot_period"],
-                "cnn_score": cnn_score, "rejection_reason": "neb_offset", "phenomenon_tag": "neb_offset",
-            }
+            return None, _archive_record(tic, sector, meta, "neb_offset", bls_res=bls_res, metrics=metrics, cnn_score=cnn_score, centroid_res=centroid_res)
 
     tls_res = None
     try:
@@ -241,6 +309,13 @@ def _vet_single_lightcurve(tic, sector, lc, meta, model, cnn_threshold=0.75, max
         except Exception as e:
             print(f"  TRICERATOPS warning on TIC {tic}: {e}")
 
+    if tric_res and (tric_res.get("FPP", 0.0) >= 0.50 or tric_res.get("NFPP", 0.0) >= 0.10):
+        print(f"TIC {tic}: archived by TRICERATOPS (FPP={tric_res['FPP']:.3f}, NFPP={tric_res['NFPP']:.3f})")
+        return None, _archive_record(
+            tic, sector, meta, "triceratops_fp",
+            bls_res=bls_res, metrics=metrics, cnn_score=cnn_score, centroid_res=centroid_res, tric_res=tric_res,
+        )
+
     save_vetting_plot(tic, sector, tmag, time, detrended, bls_res["period"], bls_res["t0"], bls_res["duration"], cnn_score, metrics, tls_res, tric_res)
 
     return {
@@ -248,6 +323,7 @@ def _vet_single_lightcurve(tic, sector, lc, meta, model, cnn_threshold=0.75, max
         "sector": sector,
         "tmag": tmag,
         "rad": meta.get("rad"),
+        "teff": meta.get("teff"),
         "author": meta.get("author"),
         "cnn_score": cnn_score,
         "bls_period": bls_res["period"],
@@ -265,22 +341,31 @@ def _vet_single_lightcurve(tic, sector, lc, meta, model, cnn_threshold=0.75, max
     }, None
 
 
+def _append_dedup_csv(path, new_rows):
+    if not new_rows:
+        return 0
+    new_df = pd.DataFrame(new_rows)
+    if os.path.exists(path):
+        old_df = pd.read_csv(path)
+        combined = pd.concat([old_df, new_df], ignore_index=True)
+    else:
+        combined = new_df
+    combined["tic"] = combined["tic"].astype(str)
+    combined = combined.drop_duplicates(subset=["tic", "sector"], keep="last")
+    combined.to_csv(path, index=False)
+    return len(combined)
+
+
 def _write_outputs(results, archived):
     if archived:
-        with open("archived_phenomena.csv", "w", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=list(archived[0].keys()))
-            writer.writeheader()
-            writer.writerows(archived)
-        print(f"Archived {len(archived)} non-planet signals -> archived_phenomena.csv")
+        total_arch = _append_dedup_csv("archived_phenomena.csv", archived)
+        print(f"Archived {len(archived)} new non-planet signals -> archived_phenomena.csv (total saved: {total_arch})")
 
     if results:
-        with open("vetted_candidates.csv", "w", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=list(results[0].keys()))
-            writer.writeheader()
-            writer.writerows(results)
-        print(f"\nDone. Saved {len(results)} vetted candidates -> vetted_candidates.csv")
+        total_cand = _append_dedup_csv("vetted_candidates.csv", results)
+        print(f"\nDone. Saved {len(results)} vetted candidates -> vetted_candidates.csv (total saved: {total_cand})")
     else:
-        print("\nDone. No candidates cleared all vetting gates.")
+        print("\nDone. No new candidates cleared all vetting gates.")
 
 
 def screen_tglc_patch(
@@ -306,6 +391,8 @@ def screen_tglc_patch(
 
     model = tf.keras.models.load_model(model_path)
     excluded = fetch_known_systems(exclude_ebs=True)
+    if os.path.exists("vetting_dataset.npz"):
+        excluded.update(str(t) for t in np.load("vetting_dataset.npz")["tics"])
 
     stars = fetch_tglc_patch(
         center_target=center_target,
@@ -313,6 +400,7 @@ def screen_tglc_patch(
         min_tmag=min_tmag,
         max_tmag=max_tmag,
         max_stars=max_stars,
+        size=45,
     )
     print(f"Extracted {len(stars)} faint TGLC stars from patch around {center_target} (S{sector})")
 
