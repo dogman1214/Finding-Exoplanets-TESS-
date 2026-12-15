@@ -183,6 +183,45 @@ def _tag_phenomenon(reason):
     return "other_anomaly"
 
 
+def _speculate_phenomenon(reason, meta, bls_res=None, metrics=None, cnn_score=None, flare_sigma=None, centroid_res=None, tric_res=None):
+    """Best physical guess for why a star got flagged, saved alongside the archive row for Phase 2."""
+    teff = meta.get("teff")
+    rad = meta.get("rad")
+    cool = (teff is not None and teff <= 4100) or (rad is not None and rad <= 0.65)
+    star_lbl = "cool M/K-dwarf" if cool else "star"
+
+    if reason == "odd_even_mismatch" and metrics:
+        return f"Likely eclipsing binary folded at half the true period (odd/even depths differ by {metrics['odd_even_sigma']:.1f} sigma)"
+    if reason == "secondary_eclipse" and metrics:
+        return f"Likely eclipsing binary with secondary eclipse ({metrics['sec_to_prim_ratio']:.0%} of primary depth, SNR={metrics['secondary_snr']:.1f})"
+    if reason == "companion_too_large" and metrics:
+        return f"Implied companion radius {metrics['implied_rjup']:.1f} R_Jup on {star_lbl} — likely eclipsing binary or bloated/diluted giant"
+    if reason == "rotation_spot_harmonic" and metrics:
+        return f"Starspot/rotation wave synced to P_rot={metrics['rot_period']:.2f}d (LS power={metrics['ls_power']:.2f})"
+    if reason == "neb_offset" and centroid_res:
+        px = centroid_res.get("diff_peak_offset_px", 0.0)
+        return f"Likely Nearby Eclipsing Binary (NEB): eclipse drops peak {px:.1f} px (~{px*21:.0f} arcsec) away from target"
+    if reason == "triceratops_fp" and tric_res:
+        return f"Statistical blend / false positive (TRICERATOPS FPP={tric_res.get('FPP', 0):.2f}, NFPP={tric_res.get('NFPP', 0):.2f})"
+    if reason == "flare_burst":
+        return f"Strong upward outburst ({flare_sigma:.1f} sigma) on {star_lbl} — candidate stellar flare / superflare"
+    if reason == "extreme_variability":
+        return f"High-amplitude variable {star_lbl} (MAD={flare_sigma*100:.1f}%) — check for contact binary, RR Lyrae, CV, or active pulsator"
+    if reason == "strong_rotation" and metrics:
+        return f"Spotted rotating {star_lbl} (P_rot={metrics['rot_period']:.2f}d, LS power={metrics['ls_power']:.2f})"
+    if reason == "too_few_transits":
+        return f"Only 1 transit observed in sector — potential long-period mono-transit planet or stochastic dipper"
+    if reason == "below_cnn_threshold" and metrics and cnn_score is not None:
+        if cnn_score >= 0.50:
+            return f"Borderline noisy transit-like shape on {star_lbl} (CNN={cnn_score:.2f}) — worth checking multi-sector stack"
+        if metrics.get("oot_wave_ratio", 0.0) > 0.7:
+            return f"Active/rippled {star_lbl} or correlated systematics (wave/depth={metrics['oot_wave_ratio']:.2f}, CNN={cnn_score:.2f})"
+        return f"Likely grazing/V-shaped binary or low-SNR noise dip (CNN={cnn_score:.2f}, SNR={metrics['transit_snr']:.1f})"
+    if reason == "low_snr" and bls_res:
+        return f"Weak periodic BLS peak (SNR={bls_res['snr']:.1f}) — likely white/red noise fluctuation"
+    return f"Unclassified {star_lbl} signal ({reason})"
+
+
 def _archive_record(tic, sector, meta, reason, bls_res=None, metrics=None, cnn_score=None, flare_sigma=None, centroid_res=None, tric_res=None):
     return {
         "tic": tic,
@@ -206,6 +245,10 @@ def _archive_record(tic, sector, meta, reason, bls_res=None, metrics=None, cnn_s
         "nfpp": tric_res["NFPP"] if tric_res else None,
         "rejection_reason": reason,
         "phenomenon_tag": _tag_phenomenon(reason),
+        "speculation": _speculate_phenomenon(
+            reason, meta, bls_res=bls_res, metrics=metrics,
+            cnn_score=cnn_score, flare_sigma=flare_sigma, centroid_res=centroid_res, tric_res=tric_res,
+        ),
     }
 
 
