@@ -17,6 +17,7 @@ A Python + TensorFlow pipeline built to search for transiting exoplanet candidat
 
 1. **Light Curve Extraction & Detrending (`pipeline.py`)**
    - `fetch_lightcurve()`: Queries `SPOC`, `TESS-SPOC`, and `QLP` via `lightkurve`, or extracts Gaia-deblended PSF photometry (`cal_psf_flux`) via `tglc` for faint/crowded targets.
+   - `fetch_s3_tglc_sector()` & `fetch_s3_tglc_multisector()`: Pulls pre-extracted `TGLC` light curves directly from STScI's public S3 bucket in parallel for fast multi-thousand-star CCD sweeps and 3–13 sector CVZ stitching.
    - `clean_and_detrend()`: Asymmetric sigma-clipping (`sigma_upper=4`, `sigma_lower=10` so deep transits aren't clipped) followed by `wotan` biweight detrending (`window_length=0.75` days) to strip slow starspot/rotation trends while keeping transit shapes intact.
    - `build_folded_views()`: Phase-folds on `(period, t0)` to produce:
      - `global_view` (201 bins across phase `[-0.5, +0.5]`) — catches secondary eclipses and out-of-transit waves.
@@ -29,7 +30,7 @@ A Python + TensorFlow pipeline built to search for transiting exoplanet candidat
    - **Secondary eclipse scan:** Checks out-of-transit phases (`|phase| >= 0.18`) for secondary dips (`secondary_snr`, `sec_to_prim_ratio`).
    - **Starspot / rotation harmonic check:** Runs `LombScargle` on the un-detrended light curve (`rot_match`, `oot_wave_ratio`) to catch rotational modulation masquerading as a transit.
    - **Implied companion radius:** Estimates $R_p \approx R_* \sqrt{\delta}$ from TIC stellar radius to flag stellar-sized eclipsing companions.
-   - **Pixel-level difference imaging (`check_centroid_shift()`):** Uses SPOC TPFs or `11x11` `TESScut` FFI cutouts to compare out-of-transit vs. in-transit frames, flagging Nearby Eclipsing Binaries (NEBs) offset from the target star.
+   - **Pixel-level difference imaging (`check_centroid_shift()`):** Uses SPOC TPFs or `11x11` `TESScut` FFI cutouts with per-cadence spatial sky subtraction, time-local out-of-transit pairing, and target WCS projection to catch Nearby Eclipsing Binaries (NEBs) offset from the target star.
    - **Bayesian validation (`run_triceratops_vetting()`):** Runs `triceratops` on finalists to estimate `FPP` and `NFPP`.
 
 3. **Leak-Free Dataset Builder (`build_vetting_dataset.py`)**
@@ -48,7 +49,9 @@ A Python + TensorFlow pipeline built to search for transiting exoplanet candidat
    - Keeps 15 confirmed faint TESS planets (`Tmag 13.5–14.0`) locked out of `vetting_dataset.npz` for blind recall testing.
    - Injects synthetic `batman` transits across `0.4%–4.0%` depths into unseen `13.5 < Tmag <= 16.0` `TGLC` light curves to plot BLS vs. physical-gate vs. CNN completeness (`recovery_completeness.png`).
 
-6. **Candidate Screening & Archiving (`find_undiscovered_candidates.py`)**
+6. **Candidate Screening & GPU/S3 Bulk Engine (`gpu_transit_search.py`, `find_undiscovered_candidates.py`)**
+   - `screen_batch_gpu()` (`gpu_transit_search.py`): Runs vectorized CUDA time-domain Tukey biweight detrending, phase-binned Box Least Squares (`n_freqs=3072`, `n_bins=256`), SDE baseline estimation, flare burst flagging, and Lomb-Scargle rotation scoring across thousands of shared-grid FITS stars simultaneously.
+   - `screen_s3_tglc_bulk()`: Streams unexcluded faint `13.5 < Tmag <= 16.0` S3 TGLC sectors, pre-screens on GPU, runs multi-core CPU BLS + physical gates + dual-view CNN, confirms surviving Camera-4 CVZ hits across `3–13` stitched S3 sectors before `TESScut` pixel NEB checks, and saves every rejected/non-transit anomaly with `speculation` notes to `archived_phenomena.csv`.
    - `screen_cvz_tglc_patch()`: Stacks multi-sector `TGLC` FFI patches (e.g. `sectors=(20, 21, 22)`) across Continuous Viewing Zones for `~81`-day light curves with 2-sector NEB verification.
    - `screen_gaia_dr4_mk_dwarfs()`: Queries ESA `gaiadr4.gaia_source` for clean (`ruwe < 1.25`), nearby (`< 200 pc`), off-galactic-plane (`|b| >= 18 deg`) faint M/K-dwarfs (`G = 15.0–17.2`, `bp_rp >= 1.80`) inside TESS Continuous Viewing Zones and vets their `TGLC` light curves.
    - `screen_tglc_patch()`: Extracts all faint stars (`13.5 < Tmag <= 16.0`) in a sky patch directly from TESS Full-Frame Images using Gaia-deblended `tglc` + TIC radius/Teff metadata (with optional `only_mk_dwarfs=True` filtering), reaching stars with no pre-made MAST light curves.
@@ -66,6 +69,8 @@ tf_env\Scripts\activate
 pip install tensorflow==2.18.0 numpy==1.26.4 pandas scikit-learn scipy matplotlib astropy lightkurve astroquery batman-package transitleastsquares wotan triceratops
 pip install oauthlib importlib_resources
 pip install --no-deps tglc
+# Optional (for RTX GPU pre-screening via gpu_transit_search.py):
+pip install torch==2.6.0+cu124 --index-url https://download.pytorch.org/whl/cu124
 ```
 
 Run stages in order:
@@ -79,6 +84,9 @@ tf_env\Scripts\python.exe cnn_model.py
 
 # 3. Check faint-star completeness vs. transit depth (recovery_completeness.png)
 tf_env\Scripts\python.exe benchmark_recovery.py
+
+# 4. Run high-throughput S3 TGLC + GPU pre-screened sweep across 4,500 faint CVZ stars
+tf_env\Scripts\python.exe find_undiscovered_candidates.py --s3-bulk --ccds 21:4:4 21:4:3 21:4:2 --max-stars 1500
 
 # 4a. Stack 3 Continuous Viewing Zone TGLC sectors across an off-plane patch
 tf_env\Scripts\python.exe -c "from find_undiscovered_candidates import screen_cvz_tglc_patch; screen_cvz_tglc_patch(center_target='TIC 229738761', sectors=(20, 21, 22))"

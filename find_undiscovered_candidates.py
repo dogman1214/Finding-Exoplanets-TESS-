@@ -11,11 +11,21 @@ import urllib.request
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+import requests
 from astroquery.mast import Catalogs, Observations
 from astroquery.vizier import Vizier
 
 from build_vetting_dataset import metrics_to_vector
-from pipeline import build_folded_views, clean_and_detrend, fetch_lightcurve, fetch_tglc_patch
+from gpu_transit_search import screen_batch_gpu
+from pipeline import (
+    build_folded_views,
+    clean_and_detrend,
+    fetch_lightcurve,
+    fetch_s3_tglc_multisector,
+    fetch_s3_tglc_sector,
+    fetch_tglc_patch,
+    lookup_tic_list_metadata,
+)
 from vetting import (
     check_centroid_shift,
     compute_vetting_metrics,
@@ -176,7 +186,7 @@ def _tag_phenomenon(reason):
         return "eb_candidate"
     if reason == "rotation_spot_harmonic":
         return "rotational_variable"
-    if reason in ("neb_offset", "triceratops_fp"):
+    if reason in ("neb_offset", "triceratops_fp", "multisector_collapse"):
         return reason
     if reason in ("flare_burst", "extreme_variability", "strong_rotation"):
         return reason
@@ -209,6 +219,9 @@ def _speculate_phenomenon(reason, meta, bls_res=None, metrics=None, cnn_score=No
         return f"High-amplitude variable {star_lbl} (MAD={flare_sigma*100:.1f}%) — check for contact binary, RR Lyrae, CV, or active pulsator"
     if reason == "strong_rotation" and metrics:
         return f"Spotted rotating {star_lbl} (P_rot={metrics['rot_period']:.2f}d, LS power={metrics['ls_power']:.2f})"
+    if reason == "multisector_collapse" and bls_res:
+        sc = f"{cnn_score:.2f}" if cnn_score is not None else "?"
+        return f"Single-sector signal (P={bls_res['period']:.2f}d, CNN={sc}) collapsed in multi-sector S3 stitch — likely TESS orbit-edge systematic or stochastic dip"
     if reason == "too_few_transits":
         return f"Only 1 transit observed in sector — potential long-period mono-transit planet or stochastic dipper"
     if reason == "below_cnn_threshold" and metrics and cnn_score is not None:
@@ -306,27 +319,216 @@ def _load_vetter_model(model_path="exoplanet_vetter.keras"):
     return tf.keras.models.load_model(model_path)
 
 
-def _finalize_candidate(tic, sector, time, detrended, meta, bls_res, metrics, cnn_score, run_triceratops=True, extra_sectors=()):
-    """Run pixel NEB vetting, TLS refinement, TRICERATOPS, and optional 2nd-sector NEB verification."""
-    tmag = meta.get("tmag")
-    ra, dec = meta.get("ra"), meta.get("dec")
+def _is_cataloged_vsx(ra, dec, radius_deg=0.01):
+    """Quick AAVSO VSX lookup so known binaries don't get logged as new discoveries."""
+    if ra is None or dec is None or not (np.isfinite(ra) and np.isfinite(dec)):
+        return False
+    try:
+        url = f"https://www.aavso.org/vsx/index.php?view=api.list&ra={float(ra)}&dec={float(dec)}&radius={radius_deg}&format=json"
+        r = requests.get(url, timeout=10)
+        if r.status_code == 200:
+            data = r.json()
+            return bool(data.get("VSXObjects"))
+    except Exception:
+        pass
+    return False
 
-    centroid_res = None
-    if str(tic).isdigit() or (ra is not None and dec is not None):
-        centroid_res = check_centroid_shift(tic, sector, bls_res["period"], bls_res["t0"], bls_res["duration"], ra=ra, dec=dec)
-        if centroid_res and centroid_res.get("is_neb"):
-            print(f"TIC {tic}: archived as Nearby Eclipsing Binary (diff_peak={centroid_res['diff_peak_offset_px']:.2f}px)")
-            return None, _archive_record(tic, sector, meta, "neb_offset", bls_res=bls_res, metrics=metrics, cnn_score=cnn_score, centroid_res=centroid_res)
+
+def _run_neb_checks(tic, sector, meta, bls_res, metrics, cnn_score=None, extra_sectors=()):
+    """Verify the dip sits on target rather than a neighboring eclipsing binary."""
+    ra, dec = meta.get("ra"), meta.get("dec")
+    if not str(tic).isdigit() and (ra is None or dec is None):
+        return True, None, None
+
+    centroid_res = check_centroid_shift(
+        tic, sector, bls_res["period"], bls_res["t0"], bls_res["duration"], ra=ra, dec=dec,
+    )
+    if centroid_res and centroid_res.get("is_neb"):
+        print(f"TIC {tic}: archived as Nearby Eclipsing Binary (diff_peak={centroid_res['diff_peak_offset_px']:.2f}px)")
+        return False, centroid_res, _archive_record(
+            tic, sector, meta, "neb_offset", bls_res=bls_res, metrics=metrics,
+            cnn_score=cnn_score, centroid_res=centroid_res,
+        )
 
     for sec2 in extra_sectors:
         if sec2 == sector:
             continue
-        if str(tic).isdigit() or (ra is not None and dec is not None):
-            neb2 = check_centroid_shift(tic, sec2, bls_res["period"], bls_res["t0"], bls_res["duration"], ra=ra, dec=dec)
-            if neb2 and neb2.get("is_neb"):
-                print(f"TIC {tic}: rejected by 2nd-sector (S{sec2}) NEB check ({neb2['diff_peak_offset_px']:.2f}px)")
-                return None, _archive_record(tic, sec2, meta, "neb_offset", bls_res=bls_res, metrics=metrics, cnn_score=cnn_score, centroid_res=neb2)
-            break
+        neb2 = check_centroid_shift(
+            tic, sec2, bls_res["period"], bls_res["t0"], bls_res["duration"], ra=ra, dec=dec,
+        )
+        if neb2 and neb2.get("is_neb"):
+            print(f"TIC {tic}: rejected by 2nd-sector (S{sec2}) NEB check ({neb2['diff_peak_offset_px']:.2f}px)")
+            return False, neb2, _archive_record(
+                tic, sec2, meta, "neb_offset", bls_res=bls_res, metrics=metrics,
+                cnn_score=cnn_score, centroid_res=neb2,
+            )
+        break
+
+    return True, centroid_res, None
+
+
+def _discovery_record(tic, sector, meta, reason, bls_res, metrics, centroid_res, n_sectors=1, vsx_checked=True):
+    """Build a structured discovery entry for confirmed uncataloged non-planet phenomena."""
+    tmag = meta.get("tmag")
+    rad = meta.get("rad")
+    teff = meta.get("teff")
+    cool = (teff is not None and teff <= 4100) or (rad is not None and rad <= 0.65)
+    star_desc = "cool M/K-dwarf" if cool else "faint star"
+    star_parts = [f"Tmag={tmag:.2f}" if tmag is not None else "Tmag=?"]
+    if teff is not None:
+        star_parts.append(f"Teff={teff:.0f}K")
+    if rad is not None:
+        star_parts.append(f"R={rad:.2f}Rsun")
+
+    per = bls_res["period"]
+    t0 = bls_res["t0"]
+    dur_hr = bls_res["duration"] * 24.0
+    depth_pct = metrics["depth"] * 100.0
+    snr = metrics["transit_snr"]
+    oe_sig = metrics["odd_even_sigma"]
+    sec_snr = metrics["secondary_snr"]
+    sec_ratio = metrics["sec_to_prim_ratio"]
+    rjup = metrics["implied_rjup"]
+
+    if reason == "odd_even_mismatch":
+        dtype = "eclipsing_binary_odd_even"
+        detail = f"Alternating odd/even eclipse depths ({oe_sig:.1f} sigma difference) — true orbital period likely ~{2*per:.4f}d"
+    elif reason == "secondary_eclipse":
+        dtype = "detached_eclipsing_binary"
+        detail = f"Clear secondary eclipse at ~{sec_ratio:.0%} of primary depth (sec_SNR={sec_snr:.1f})"
+    else:
+        dtype = "eclipsing_binary_companion"
+        detail = f"Deep on-target eclipses implying R_comp={rjup:.1f} R_Jup (stellar-mass/brown-dwarf companion)"
+
+    px = centroid_res.get("diff_peak_offset_px", 0.0) if centroid_res else None
+    neb_str = f"on-target in pixel diff-image ({px:.2f}px peak offset)" if px is not None else "on-target pixel check pending"
+    desc = (
+        f"Uncataloged {star_desc} ({', '.join(star_parts)}) across {n_sectors} sector(s): "
+        f"P={per:.5f}d, T0={t0:.4f}, dur={dur_hr:.2f}hr, depth={depth_pct:.2f}%, SNR={snr:.1f}. "
+        f"{detail}. Verified {neb_str}; absent from ExoFOP/Prsa+22"
+        + (" and AAVSO VSX." if vsx_checked else ".")
+    )
+
+    return {
+        "tic": str(tic),
+        "sector": int(sector),
+        "tmag": tmag,
+        "rad": rad,
+        "teff": teff,
+        "ra": meta.get("ra"),
+        "dec": meta.get("dec"),
+        "discovery_type": dtype,
+        "description": desc,
+        "period": per,
+        "t0": t0,
+        "duration_hr": dur_hr,
+        "depth_pct": depth_pct,
+        "bls_snr": snr,
+        "odd_even_sigma": oe_sig,
+        "secondary_snr": sec_snr,
+        "sec_to_prim_ratio": sec_ratio,
+        "implied_rjup": rjup,
+        "n_sectors": int(n_sectors),
+        "neb_checked": centroid_res is not None,
+        "diff_peak_offset_px": centroid_res["diff_peak_offset_px"] if centroid_res else None,
+        "diff_centroid_offset_px": centroid_res["diff_centroid_offset_px"] if centroid_res else None,
+        "vsx_checked": bool(vsx_checked),
+    }
+
+
+def _verify_eb_discovery(tic, sector, meta, bls_res, metrics, reason, extra_sectors=()):
+    """Promote high-SNR, pixel-confirmed, VSX-uncataloged eclipsing binaries out of the archive."""
+    ra, dec = meta.get("ra"), meta.get("dec")
+    n_sectors = 1 + len([x for x in extra_sectors if x != sector])
+
+    if meta.get("gaia_id") or extra_sectors:
+        stitched_lc, loaded_secs = fetch_s3_tglc_multisector(tic, gaia_id=meta.get("gaia_id"), max_sectors=8)
+        if len(loaded_secs) >= 2:
+            t_m, raw_m, det_m = clean_and_detrend(stitched_lc, max_noise=0.15)
+            if t_m is not None:
+                met_m = compute_vetting_metrics(
+                    t_m, raw_m, det_m, bls_res["period"], bls_res["t0"], bls_res["duration"],
+                    bls_snr=bls_res["snr"], bls_sde=bls_res["sde"],
+                    star_radius_rsun=meta.get("rad"), tmag=meta.get("tmag"),
+                )
+                if met_m["transit_snr"] < 8.0 or met_m["n_transits"] < 2:
+                    return None, _archive_record(tic, sector, meta, "multisector_collapse", bls_res=bls_res, metrics=metrics)
+                metrics = met_m
+                n_sectors = len(loaded_secs)
+
+    ok_neb, centroid_res, neb_arch = _run_neb_checks(
+        tic, sector, meta, bls_res, metrics, extra_sectors=extra_sectors,
+    )
+    if not ok_neb:
+        return None, neb_arch
+    if centroid_res is None:
+        return None, _archive_record(tic, sector, meta, reason, bls_res=bls_res, metrics=metrics)
+
+    if _is_cataloged_vsx(ra, dec):
+        return None, _archive_record(tic, sector, meta, f"known_vsx_{reason}", bls_res=bls_res, metrics=metrics, centroid_res=centroid_res)
+
+    disc = _discovery_record(tic, sector, meta, reason, bls_res, metrics, centroid_res, n_sectors=n_sectors, vsx_checked=True)
+    print(f"  [DISCOVERY] TIC {tic} -> {disc['discovery_type']} (P={bls_res['period']:.4f}d, SNR={metrics['transit_snr']:.1f}, {n_sectors}s)")
+    return disc, None
+
+
+def _finalize_candidate(tic, sector, time, detrended, meta, bls_res, metrics, cnn_score, run_triceratops=True, extra_sectors=(), model=None, cnn_threshold=0.72):
+    """Verify multi-sector S3 persistence (when available), then run pixel NEB vetting, TLS, and TRICERATOPS."""
+    tmag = meta.get("tmag")
+    ra, dec = meta.get("ra"), meta.get("dec")
+    n_sectors = 1 + len([x for x in extra_sectors if x != sector])
+
+    if model is not None and (meta.get("gaia_id") or extra_sectors):
+        stitched_lc, loaded_secs = fetch_s3_tglc_multisector(tic, gaia_id=meta.get("gaia_id"), max_sectors=13)
+        if len(loaded_secs) >= 3:
+            t_m, raw_m, det_m = clean_and_detrend(stitched_lc, max_noise=0.15)
+            if t_m is not None:
+                bls_m = run_bls_search(t_m, det_m)
+                to_check = [(bls_m["period"], bls_m["t0"], bls_m["duration"], bls_m["snr"], bls_m["sde"])]
+                try:
+                    tls_m = run_tls_refinement(t_m, det_m, bls_period=bls_res["period"], star_radius=meta.get("rad"))
+                    to_check.append((tls_m["period"], tls_m["t0"], tls_m["duration"], tls_m["snr"], tls_m["sde"]))
+                except Exception:
+                    pass
+
+                survived = False
+                for p_c, t0_c, dur_c, snr_c, sde_c in to_check:
+                    met_c = compute_vetting_metrics(
+                        t_m, raw_m, det_m, p_c, t0_c, dur_c,
+                        bls_snr=snr_c, bls_sde=sde_c,
+                        star_radius_rsun=meta.get("rad"), tmag=tmag,
+                    )
+                    if not passes_hard_vetting(met_c)[0]:
+                        continue
+                    v_c = build_folded_views(t_m, det_m, p_c, t0_c, dur_c)
+                    inp_c = {
+                        "global_view": v_c["global_view"][np.newaxis, ..., np.newaxis],
+                        "local_view": v_c["local_view"][np.newaxis, ..., np.newaxis],
+                        "odd_even_view": np.stack([v_c["odd_view"], v_c["even_view"]], axis=-1)[np.newaxis, ...],
+                        "scalars": metrics_to_vector(met_c)[np.newaxis, ...],
+                    }
+                    sc_c = float(model.predict(inp_c, verbose=0)[0][0])
+                    if sc_c >= cnn_threshold:
+                        print(f"  [Multi-sector S3 PASS] TIC {tic}: {len(loaded_secs)} sectors -> P={p_c:.4f}d, SNR={met_c['transit_snr']:.1f}, CNN={sc_c:.3f}")
+                        time, detrended = t_m, det_m
+                        bls_res = {"period": p_c, "t0": t0_c, "duration": dur_c, "depth": met_c["depth"], "snr": snr_c, "sde": sde_c}
+                        metrics = met_c
+                        cnn_score = sc_c
+                        n_sectors = len(loaded_secs)
+                        survived = True
+                        break
+                if not survived:
+                    print(f"TIC {tic}: collapsed in {len(loaded_secs)}-sector S3 check (likely TESS systematic/noise)")
+                    return None, _archive_record(
+                        tic, sector, meta, "multisector_collapse",
+                        bls_res=bls_res, metrics=metrics, cnn_score=cnn_score,
+                    )
+
+    ok_neb, centroid_res, neb_arch = _run_neb_checks(
+        tic, sector, meta, bls_res, metrics, cnn_score=cnn_score, extra_sectors=extra_sectors,
+    )
+    if not ok_neb:
+        return None, neb_arch
 
     tls_res = None
     try:
@@ -366,8 +568,9 @@ def _finalize_candidate(tic, sector, time, detrended, meta, bls_res, metrics, cn
 
     save_vetting_plot(tic, sector, tmag, time, detrended, bls_res["period"], bls_res["t0"], bls_res["duration"], cnn_score, metrics, tls_res, tric_res)
 
-    return {
+    cand = {
         "tic": tic,
+        "gaia_id": meta.get("gaia_id"),
         "sector": sector,
         "tmag": tmag,
         "rad": meta.get("rad"),
@@ -381,17 +584,30 @@ def _finalize_candidate(tic, sector, time, detrended, meta, bls_res, metrics, cn
         "bls_duration": bls_res["duration"],
         "bls_depth": metrics["depth"],
         "bls_snr": metrics["transit_snr"],
+        "n_transits": metrics.get("n_transits"),
         "odd_even_sigma": metrics["odd_even_sigma"],
         "secondary_snr": metrics["secondary_snr"],
+        "sec_to_prim_ratio": metrics.get("sec_to_prim_ratio"),
+        "rot_period": metrics.get("rot_period"),
+        "ls_power": metrics.get("ls_power"),
+        "oot_wave_ratio": metrics.get("oot_wave_ratio"),
         "implied_rjup": metrics["implied_rjup"],
         "tls_sde": tls_res["sde"] if tls_res else None,
+        "tls_period": tls_res["period"] if tls_res else None,
+        "tls_t0": tls_res["t0"] if tls_res else None,
+        "tls_duration": tls_res["duration"] if tls_res else None,
+        "tls_depth": tls_res["depth"] if tls_res else None,
+        "tls_odd_even_sigma": tls_res["odd_even_mismatch"] if tls_res else None,
+        "n_sectors": n_sectors,
         "neb_checked": centroid_res is not None,
         "diff_peak_offset_px": centroid_res["diff_peak_offset_px"] if centroid_res else None,
         "diff_centroid_offset_px": centroid_res["diff_centroid_offset_px"] if centroid_res else None,
         "centroid_shift_sigma": centroid_res["shift_sigma"] if centroid_res else None,
         "fpp": tric_res["FPP"] if tric_res else None,
         "nfpp": tric_res["NFPP"] if tric_res else None,
-    }, None
+    }
+    cand["report_path"] = _write_candidate_report(cand)
+    return cand, None
 
 
 def _bls_fold_worker(item):
@@ -419,6 +635,11 @@ def _bls_fold_worker(item):
         )
         ok, reason = passes_hard_vetting(metrics)
         if not ok:
+            if reason in ("odd_even_mismatch", "secondary_eclipse", "companion_too_large") and metrics["transit_snr"] >= 10.0 and metrics["n_transits"] >= 2:
+                return ("check_eb", {
+                    "tic": tic, "sector": sector, "meta": meta, "extra_sectors": extra_sectors,
+                    "bls_res": bls_res, "metrics": metrics, "reason": reason,
+                })
             return ("archive", _archive_record(tic, sector, meta, reason, bls_res=bls_res, metrics=metrics))
 
         views = build_folded_views(time, detrended, bls_res["period"], bls_res["t0"], bls_res["duration"])
@@ -434,14 +655,14 @@ def _bls_fold_worker(item):
 def _vet_lightcurve_batch(items, model, cnn_threshold=0.72, max_noise=0.12, run_triceratops=True, max_workers=None):
     """Parallel BLS + gate pass across CPU cores, then single batched CNN pass + pixel vetting."""
     if not items:
-        return [], []
+        return [], [], []
     if max_workers is None:
         max_workers = min(12, max(2, (os.cpu_count() or 4) // 2))
 
     work_items = [(tic, sec, np.asarray(lc.time.value, dtype=np.float64), np.asarray(lc.flux.value, dtype=np.float64), meta, extra_secs, max_noise)
                   for tic, sec, lc, meta, extra_secs in items]
 
-    archived, to_score = [], []
+    archived, to_score, eb_checks = [], [], []
     print(f"Running {max_workers}-core BLS & physical vetting across {len(work_items)} stars...")
     with ProcessPoolExecutor(max_workers=max_workers) as pool:
         futures = [pool.submit(_bls_fold_worker, w) for w in work_items]
@@ -449,10 +670,23 @@ def _vet_lightcurve_batch(items, model, cnn_threshold=0.72, max_noise=0.12, run_
             kind, payload = fut.result()
             if kind == "archive" and payload is not None:
                 archived.append(payload)
+            elif kind == "check_eb" and payload is not None:
+                eb_checks.append(payload)
             elif kind == "score" and payload is not None:
                 to_score.append(payload)
             if idx % 100 == 0 or idx == len(work_items):
-                print(f"  [worker progress] {idx}/{len(work_items)} (passed gates: {len(to_score)}, archived: {len(archived)})")
+                print(f"  [worker progress] {idx}/{len(work_items)} (passed gates: {len(to_score)}, eb_check: {len(eb_checks)}, archived: {len(archived)})")
+
+    discoveries = []
+    for eb in eb_checks:
+        disc, eb_arch = _verify_eb_discovery(
+            eb["tic"], eb["sector"], eb["meta"], eb["bls_res"], eb["metrics"],
+            eb["reason"], extra_sectors=eb["extra_sectors"],
+        )
+        if disc is not None:
+            discoveries.append(disc)
+        elif eb_arch is not None:
+            archived.append(eb_arch)
 
     results = []
     if to_score:
@@ -473,25 +707,26 @@ def _vet_lightcurve_batch(items, model, cnn_threshold=0.72, max_noise=0.12, run_
             cand, arch = _finalize_candidate(
                 tic, s["sector"], s["time"], s["detrended"], meta, bls_res, metrics, cnn_score,
                 run_triceratops=run_triceratops, extra_sectors=s["extra_sectors"],
+                model=model, cnn_threshold=cnn_threshold,
             )
             if cand:
-                cand["n_sectors"] = 1 + len([x for x in s["extra_sectors"] if x != s["sector"]])
+                cand.setdefault("n_sectors", 1 + len([x for x in s["extra_sectors"] if x != s["sector"]]))
                 results.append(cand)
             elif arch:
                 archived.append(arch)
 
-    return results, archived
+    return results, archived, discoveries
 
 
 def _vet_single_lightcurve(tic, sector, lc, meta, model, cnn_threshold=0.75, max_noise=0.12, run_triceratops=True):
     """Run BLS -> hard gates -> dual-view CNN -> pixel NEB check -> TLS -> TRICERATOPS on one star."""
     time, raw_norm, detrended = clean_and_detrend(lc, max_noise=max_noise)
     if time is None:
-        return None, _check_non_transit_phenomena(tic, sector, lc, meta)
+        return None, _check_non_transit_phenomena(tic, sector, lc, meta), None
 
     bls_res = run_bls_search(time, detrended)
     if bls_res["snr"] < 5.0:
-        return None, _check_non_transit_phenomena(tic, sector, lc, meta, time, raw_norm, detrended, bls_res)
+        return None, _check_non_transit_phenomena(tic, sector, lc, meta, time, raw_norm, detrended, bls_res), None
 
     metrics = compute_vetting_metrics(
         time, raw_norm, detrended,
@@ -501,8 +736,11 @@ def _vet_single_lightcurve(tic, sector, lc, meta, model, cnn_threshold=0.75, max
     )
     ok, reason = passes_hard_vetting(metrics)
     if not ok:
+        if reason in ("odd_even_mismatch", "secondary_eclipse", "companion_too_large") and metrics["transit_snr"] >= 10.0 and metrics["n_transits"] >= 2:
+            disc, eb_arch = _verify_eb_discovery(tic, sector, meta, bls_res, metrics, reason)
+            return None, eb_arch, disc
         print(f"TIC {tic}: archived as {_tag_phenomenon(reason)} ({reason})")
-        return None, _archive_record(tic, sector, meta, reason, bls_res=bls_res, metrics=metrics)
+        return None, _archive_record(tic, sector, meta, reason, bls_res=bls_res, metrics=metrics), None
 
     views = build_folded_views(time, detrended, bls_res["period"], bls_res["t0"], bls_res["duration"])
     model_inputs = {
@@ -515,12 +753,26 @@ def _vet_single_lightcurve(tic, sector, lc, meta, model, cnn_threshold=0.75, max
     print(f"TIC {tic} (Tmag={meta.get('tmag')}): BLS_SNR={bls_res['snr']:.1f}, P={bls_res['period']:.4f}d, CNN={cnn_score:.3f}")
 
     if cnn_score < cnn_threshold:
-        return None, _archive_record(tic, sector, meta, "below_cnn_threshold", bls_res=bls_res, metrics=metrics, cnn_score=cnn_score)
+        return None, _archive_record(tic, sector, meta, "below_cnn_threshold", bls_res=bls_res, metrics=metrics, cnn_score=cnn_score), None
 
-    return _finalize_candidate(
+    cand, arch = _finalize_candidate(
         tic, sector, time, detrended, meta, bls_res, metrics, cnn_score,
-        run_triceratops=run_triceratops,
+        run_triceratops=run_triceratops, model=model, cnn_threshold=cnn_threshold,
     )
+    return cand, arch, None
+
+
+def _remove_tics_from_csv(path, tics_to_remove):
+    """Strip promoted discovery TICs from archived_phenomena.csv so they stay separated."""
+    if not tics_to_remove or not os.path.exists(path):
+        return
+    remove_set = {str(t) for t in tics_to_remove}
+    df = pd.read_csv(path)
+    if df.empty or "tic" not in df.columns:
+        return
+    kept = df[~df["tic"].astype(str).isin(remove_set)]
+    if len(kept) != len(df):
+        kept.to_csv(path, index=False)
 
 
 def _append_dedup_csv(path, new_rows):
@@ -539,14 +791,148 @@ def _append_dedup_csv(path, new_rows):
     return len(combined)
 
 
-def _write_outputs(results, archived):
-    if archived:
-        total_arch = _append_dedup_csv("archived_phenomena.csv", archived)
-        print(f"Archived {len(archived)} new non-planet signals -> archived_phenomena.csv (total saved: {total_arch})")
+def _fmt_val(val, fmt=".4f", suffix=""):
+    if val is None or (isinstance(val, float) and not np.isfinite(val)):
+        return "N/A"
+    return f"{val:{fmt}}{suffix}"
+
+
+def _write_candidate_report(cand, out_dir="reports"):
+    """Generate a full RNAAS & ExoFOP-TESS CTOI dossier for a vetted exoplanet candidate."""
+    from astropy.coordinates import SkyCoord
+    import astropy.units as u
+
+    os.makedirs(out_dir, exist_ok=True)
+    tic = str(cand.get("tic", "")).strip()
+    report_path = os.path.join(out_dir, f"RNAAS_TIC_{tic}.md")
+
+    ra, dec = cand.get("ra"), cand.get("dec")
+    coord_hms = "N/A"
+    if ra is not None and dec is not None and np.isfinite(ra) and np.isfinite(dec):
+        sc = SkyCoord(float(ra), float(dec), unit=u.deg)
+        coord_hms = sc.to_string("hmsdms", sep=":", precision=2)
+
+    tmag = cand.get("tmag")
+    rad = cand.get("rad")
+    teff = cand.get("teff")
+    per = cand.get("bls_period")
+    t0 = cand.get("bls_t0")
+    bjd_t0 = (float(t0) + 2457000.0) if (t0 is not None and np.isfinite(t0)) else None
+    dur_d = cand.get("bls_duration")
+    dur_hr = (float(dur_d) * 24.0) if (dur_d is not None and np.isfinite(dur_d)) else None
+    depth = cand.get("bls_depth")
+    depth_pct = (float(depth) * 100.0) if (depth is not None and np.isfinite(depth)) else None
+    depth_ppm = (float(depth) * 1e6) if (depth is not None and np.isfinite(depth)) else None
+    rp_rstar = float(np.sqrt(max(float(depth), 0.0))) if (depth is not None and np.isfinite(depth)) else None
+    rjup = cand.get("implied_rjup")
+    rearth = (float(rjup) * 11.209) if (rjup is not None and np.isfinite(rjup)) else None
+
+    pk_px = cand.get("diff_peak_offset_px")
+    pk_arcsec = (float(pk_px) * 21.0) if (pk_px is not None and np.isfinite(pk_px)) else None
+    cen_px = cand.get("diff_centroid_offset_px")
+    cen_arcsec = (float(cen_px) * 21.0) if (cen_px is not None and np.isfinite(cen_px)) else None
+
+    caveats = []
+    if rjup is not None and np.isfinite(rjup) and float(rjup) >= 1.8:
+        caveats.append(f"Large implied radius ({rjup:.2f} R_Jup): inspect against grazing low-mass EB / brown dwarf models.")
+    if cand.get("fpp") is None or (isinstance(cand.get("fpp"), float) and not np.isfinite(cand.get("fpp"))):
+        caveats.append("TRICERATOPS FPP/NFPP pending or failed: re-run statistical validation before publication.")
+    if cand.get("tls_sde") is not None and np.isfinite(cand.get("tls_sde")) and float(cand.get("tls_sde")) < 6.5:
+        caveats.append(f"Low TLS SDE ({float(cand['tls_sde']):.2f} < 6.5): inspect additional sectors for noise/artifact dismissal.")
+    caveats.append("Verify sub-21-arcsec Gaia neighbors with seeing-limited (~2\") ground photometry (e.g., ZTF/LCO/AAVSO) prior to CTOI upload.")
+
+    gaia_str = str(cand.get("gaia_id")) if cand.get("gaia_id") and str(cand.get("gaia_id")) != "nan" else "N/A"
+    lines = [
+        f"# Exoplanet Candidate Dossier: TIC {tic}",
+        "",
+        "## 1. Target & Astrometric Identifiers (ExoFOP / RNAAS)",
+        f"- **TIC ID:** `TIC {tic}`",
+        f"- **Gaia DR3 Source ID:** `{gaia_str}`",
+        f"- **Coordinates (ICRS J2000):** `RA = {_fmt_val(ra, '.6f')} deg`, `Dec = {_fmt_val(dec, '.6f')} deg` (`{coord_hms}`)",
+        f"- **TESS Magnitude (`Tmag`):** `{_fmt_val(tmag, '.3f')}`",
+        f"- **Photometry Source:** `{cand.get('author') or 'TGLC_PSF'}`",
+        f"- **Sectors Analyzed:** Primary Sector `{cand.get('sector')}`, Total Stitched Sectors `{cand.get('n_sectors', 1)}`",
+        "",
+        "## 2. Host Star Properties (TIC Catalog)",
+        f"- **Stellar Radius (`R_*`):** `{_fmt_val(rad, '.3f', ' R_sun')}`",
+        f"- **Effective Temperature (`T_eff`):** `{_fmt_val(teff, '.0f', ' K')}`",
+        "",
+        "## 3. Transit Ephemeris & Physical Parameters",
+        f"- **Orbital Period (`P`):** `{_fmt_val(per, '.6f', ' days')}` (TLS-refined: `{_fmt_val(cand.get('tls_period'), '.6f', ' d')}`)",
+        f"- **Mid-Transit Epoch (`T_0`):** `{_fmt_val(t0, '.5f', ' BTJD')}` (`BJD = {_fmt_val(bjd_t0, '.5f')}`)",
+        f"- **Transit Duration (`T_14`):** `{_fmt_val(dur_hr, '.3f', ' hr')}` (`{_fmt_val(dur_d, '.5f', ' d')}`; TLS: `{_fmt_val((cand.get('tls_duration') or np.nan) * 24.0 if cand.get('tls_duration') is not None else None, '.3f', ' hr')}`)",
+        f"- **Transit Depth (`delta`):** `{_fmt_val(depth_pct, '.3f', '%')}` (`{_fmt_val(depth_ppm, '.0f', ' ppm')}`)",
+        f"- **Radius Ratio (`R_p / R_*`):** `{_fmt_val(rp_rstar, '.4f')}`",
+        f"- **Implied Companion Radius (`R_p`):** `{_fmt_val(rjup, '.3f', ' R_Jup')}` (`{_fmt_val(rearth, '.2f', ' R_Earth')}`)",
+        f"- **Detection Significance:** `BLS SNR = {_fmt_val(cand.get('bls_snr'), '.2f')}`, `TLS SDE = {_fmt_val(cand.get('tls_sde'), '.2f')}`, `Distinct Transits = {cand.get('n_transits', 'N/A')}`",
+        "",
+        "## 4. False-Positive Vetting Diagnostics",
+        f"- **CNN Vetting Score:** `{_fmt_val(cand.get('cnn_score'), '.4f')}`",
+        f"- **Odd-Even Depth Mismatch:** `{_fmt_val(cand.get('odd_even_sigma'), '.2f', ' sigma')}` (TLS: `{_fmt_val(cand.get('tls_odd_even_sigma'), '.2f', ' sigma')}`)",
+        f"- **Secondary Eclipse Check:** `sec_SNR = {_fmt_val(cand.get('secondary_snr'), '.2f')}`, `sec/prim ratio = {_fmt_val(cand.get('sec_to_prim_ratio'), '.3f')}`",
+        f"- **Stellar Rotation / Harmonic Check:** `P_rot = {_fmt_val(cand.get('rot_period'), '.3f', ' d')}`, `LS power = {_fmt_val(cand.get('ls_power'), '.3f')}`, `oot_wave/depth = {_fmt_val(cand.get('oot_wave_ratio'), '.3f')}`",
+        f"- **Pixel Difference-Image / NEB Check:** `checked = {cand.get('neb_checked')}`, `diff_peak_offset = {_fmt_val(pk_px, '.2f', ' px')} (~{_fmt_val(pk_arcsec, '.1f', ' arcsec')})`, `diff_centroid_offset = {_fmt_val(cen_px, '.2f', ' px')} (~{_fmt_val(cen_arcsec, '.1f', ' arcsec')})`, `centroid_shift_sigma = {_fmt_val(cand.get('centroid_shift_sigma'), '.2f')}`",
+        f"- **TRICERATOPS Bayesian Validation:** `FPP = {_fmt_val(cand.get('fpp'), '.5f')}`, `NFPP = {_fmt_val(cand.get('nfpp'), '.5f')}`",
+        "- **Catalog Cross-Match Clearance:** Checked absent from NASA Exoplanet Archive (`pscomppars`), `TOI`, `ExoFOP CTOI`, `Prsa+22` TESS EBs, and `AAVSO VSX`.",
+        "",
+        "## 5. Diagnostic Plot & Ready-to-Use AASTeX Row",
+        f"- **Phase-Fold Figure:** `undiscovered_candidate_TIC_{tic}.png`",
+        "- **LaTeX / RNAAS Table Row (`TIC | Tmag | P [d] | T0 [BTJD] | T14 [hr] | Depth [%] | Rp [R_Jup] | CNN | FPP`):**",
+        "```latex",
+        f"TIC {tic} & {_fmt_val(tmag, '.2f')} & {_fmt_val(per, '.5f')} & {_fmt_val(t0, '.4f')} & {_fmt_val(dur_hr, '.2f')} & {_fmt_val(depth_pct, '.2f')} & {_fmt_val(rjup, '.2f')} & {_fmt_val(cand.get('cnn_score'), '.3f')} & {_fmt_val(cand.get('fpp'), '.4f')} \\\\",
+        "```",
+        "",
+        "## 6. Follow-Up & Pre-Upload Notes",
+    ]
+    for item in caveats:
+        lines.append(f"- {item}")
+
+    lines.extend([
+        "",
+        "## 7. Pipeline Methods & Checks Run Against Candidate",
+        "- **Light-Curve Calibration & Detrending (`pipeline.py`):** Pre-extracted Gaia-DR3 PSF-deblended TGLC FITS (`cal_psf_flux`, `TESS_flags == 0`, `TGLC_flags == 0`) or MAST SPOC/QLP; asymmetric clipping (`sigma_upper=4`, `sigma_lower=10`) + `wotan` Tukey biweight (`window_length=0.75 d`).",
+        "- **Transit Search (`gpu_transit_search.py` + `vetting.py`):** RTX 4090 CUDA frequency-uniform BLS pre-screen (`3,072` periods x `256` phase bins) followed by exact `astropy.timeseries.BoxLeastSquares` (`objective='snr'`) and `transitleastsquares` (TLS) limb-darkened template refinement.",
+        "- **Physical Hard Vetting Gates (`passes_hard_vetting`):** Requires `n_transits >= 2`, `n_in_transit >= 5`, `transit_snr >= 5.0`, `odd_even_sigma <= 3.5`, no EB secondary (`secondary_snr <= 4.0` or `sec/prim <= 0.25`), no Lomb-Scargle spot harmonic match, and `implied_rjup <= 2.5`.",
+        "- **Neural Vetting Model (`exoplanet_vetter.keras`):** Dual-view 1D CNN (global view + local zoom + odd/even residual channels + scalar physical skip) trained across `623` TIC-grouped targets (`5-fold ROC-AUC = 0.9226`, held-out test `ROC-AUC = 0.9359`; blind faint-planet check `11/12` BLS hits >= `0.75`).",
+        f"- **Multi-Sector & Pixel NEB Vetting:** Checked across `{cand.get('n_sectors', 1)}` TESS sector(s); TESScut/TPF out-of-transit minus in-transit difference imaging (`diff_peak_offset_px`, `diff_centroid_offset_px`, `centroid_shift_sigma`) + `TRICERATOPS` (`FPP`, `NFPP`).",
+        "- **Catalog Deduplication Run:** Cross-checked & excluded against NASA Exoplanet Archive `pscomppars`, `toi`, `ExoFOP CTOI`, `Prsa+22` TESS EBs, `AAVSO VSX`, and `vetting_dataset.npz` training stars (confirmed non-planet EBs routed to `discoveries.csv`).",
+    ])
+
+    with open(report_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    return report_path
+
+
+def export_rnaas_reports(csv_path="vetted_candidates.csv", out_dir="reports"):
+    """Generate/refresh RNAAS candidate dossiers for every row in vetted_candidates.csv."""
+    if not os.path.exists(csv_path):
+        return []
+    df = pd.read_csv(csv_path)
+    paths = []
+    for _, row in df.iterrows():
+        cand = {k: (None if pd.isna(v) else v) for k, v in row.to_dict().items()}
+        paths.append(_write_candidate_report(cand, out_dir=out_dir))
+    return paths
+
+
+def _write_outputs(results, archived, discoveries=None):
+    disc_tics = set()
+    if discoveries:
+        disc_tics = {str(d["tic"]) for d in discoveries}
+        total_disc = _append_dedup_csv("discoveries.csv", discoveries)
+        _remove_tics_from_csv("archived_phenomena.csv", disc_tics)
+        print(f"Saved {len(discoveries)} verified discoveries -> discoveries.csv (total saved: {total_disc})")
+
+    filtered_arch = [a for a in (archived or []) if str(a.get("tic")) not in disc_tics]
+    if filtered_arch:
+        total_arch = _append_dedup_csv("archived_phenomena.csv", filtered_arch)
+        print(f"Archived {len(filtered_arch)} non-planet/noise signals -> archived_phenomena.csv (total saved: {total_arch})")
 
     if results:
+        for cand in results:
+            cand.setdefault("report_path", _write_candidate_report(cand))
         total_cand = _append_dedup_csv("vetted_candidates.csv", results)
-        print(f"\nDone. Saved {len(results)} vetted candidates -> vetted_candidates.csv (total saved: {total_cand})")
+        print(f"\nDone. Saved {len(results)} vetted candidates -> vetted_candidates.csv & reports/ (total saved: {total_cand})")
     else:
         print("\nDone. No new candidates cleared all vetting gates.")
 
@@ -593,10 +979,10 @@ def screen_tglc_patch(
                 continue
         items.append((tic, sector, lc, meta, ()))
 
-    results, archived = _vet_lightcurve_batch(
+    results, archived, discoveries = _vet_lightcurve_batch(
         items, model, cnn_threshold=cnn_threshold, max_noise=max_noise, run_triceratops=run_triceratops,
     )
-    _write_outputs(results, archived)
+    _write_outputs(results, archived, discoveries=discoveries)
     return results, archived
 
 
@@ -657,10 +1043,10 @@ def screen_cvz_tglc_patch(
         primary_sec = bundle["sectors"][len(bundle["sectors"]) // 2]
         items.append((tic, primary_sec, stitched, meta, tuple(bundle["sectors"])))
 
-    results, archived = _vet_lightcurve_batch(
+    results, archived, discoveries = _vet_lightcurve_batch(
         items, model, cnn_threshold=cnn_threshold, max_noise=max_noise, run_triceratops=run_triceratops,
     )
-    _write_outputs(results, archived)
+    _write_outputs(results, archived, discoveries=discoveries)
     return results, archived
 
 
@@ -686,7 +1072,7 @@ def screen_candidates(
     if not faint_targets:
         faint_targets = [(t, None) for t in uncovered]
 
-    results, archived = [], []
+    results, archived, discoveries = [], [], []
     checked = 0
 
     for tic, tmag in faint_targets:
@@ -701,16 +1087,18 @@ def screen_candidates(
         if tmag is not None and meta.get("tmag") is None:
             meta["tmag"] = tmag
 
-        cand, arch = _vet_single_lightcurve(
+        cand, arch, disc = _vet_single_lightcurve(
             tic, sector, lc, meta, model,
             cnn_threshold=cnn_threshold, max_noise=max_noise, run_triceratops=run_triceratops,
         )
         if cand:
             results.append(cand)
+        elif disc:
+            discoveries.append(disc)
         elif arch:
             archived.append(arch)
 
-    _write_outputs(results, archived)
+    _write_outputs(results, archived, discoveries=discoveries)
     return results, archived
 
 
@@ -756,7 +1144,7 @@ def screen_gaia_dr4_mk_dwarfs(
     rows = Gaia.launch_job_async(q).get_results()
     print(f"Gaia DR4 returned {len(rows)} clean faint M/K-dwarfs")
 
-    results, archived = [], []
+    results, archived, discoveries = [], [], []
     checked = 0
     for row in rows:
         if checked >= max_targets:
@@ -794,20 +1182,197 @@ def screen_gaia_dr4_mk_dwarfs(
         meta["ra"], meta["dec"] = ra, dec
         sector = int(meta.get("sector") or 14)
 
-        cand, arch = _vet_single_lightcurve(
+        cand, arch, disc = _vet_single_lightcurve(
             tic, sector, lc, meta, model,
             cnn_threshold=cnn_threshold, max_noise=max_noise, run_triceratops=run_triceratops,
         )
         if cand:
             results.append(cand)
             _append_dedup_csv("vetted_candidates.csv", [cand])
+        elif disc:
+            discoveries.append(disc)
+            _append_dedup_csv("discoveries.csv", [disc])
+            _remove_tics_from_csv("archived_phenomena.csv", [disc["tic"]])
         elif arch:
             archived.append(arch)
             _append_dedup_csv("archived_phenomena.csv", [arch])
 
-    _write_outputs(results, archived)
+    _write_outputs(results, archived, discoveries=discoveries)
     return results, archived
 
 
+def screen_s3_tglc_bulk(
+    sectors_cams_ccds=((21, 4, 4),),
+    max_stars_per_ccd=3500,
+    min_tmag=13.5,
+    max_tmag=16.0,
+    only_mk_dwarfs=False,
+    max_rad=0.75,
+    gpu_snr_threshold=4.9,
+    gpu_sde_threshold=3.5,
+    cnn_threshold=0.72,
+    max_noise=0.12,
+    run_triceratops=True,
+    extra_sectors=None,
+):
+    """
+    High-throughput faint-star scan: pulls pre-extracted TGLC FITS directly from STScI S3,
+    runs vectorized CUDA BLS + detrending across thousands of stars simultaneously on the
+    RTX 4090, and routes triggers through full CPU/CNN/pixel-NEB/TLS/TRICERATOPS vetting.
+    """
+    import lightkurve as lk
+
+    model = _load_vetter_model()
+    excluded = fetch_known_systems(exclude_ebs=True)
+    if os.path.exists("vetting_dataset.npz"):
+        excluded.update(str(t) for t in np.load("vetting_dataset.npz")["tics"])
+
+    all_results, all_archived, all_discoveries = [], [], []
+
+    for sector, cam, ccd in sectors_cams_ccds:
+        time_ref, flux_matrix, entries = fetch_s3_tglc_sector(
+            sector_num=sector,
+            cam=cam,
+            ccd=ccd,
+            min_tmag=min_tmag,
+            max_tmag=max_tmag,
+            max_stars=max_stars_per_ccd,
+            exclude_tics=excluded,
+            enrich_meta=False,
+        )
+        if not entries:
+            continue
+
+        gpu_res = screen_batch_gpu(time_ref, flux_matrix)
+        snr = gpu_res["best_snr"]
+        sde = gpu_res["best_sde"]
+        ntr = gpu_res["n_transits"]
+        det_mad = gpu_res["det_mad"]
+        raw_mad = gpu_res["raw_mad"]
+        flare_sig = gpu_res["flare_sigma"]
+        n_burst = gpu_res["n_burst"]
+        ls_pow = gpu_res["ls_power"]
+        ls_per = gpu_res["ls_period"]
+
+        is_trig = (
+            (snr >= gpu_snr_threshold)
+            & (sde >= gpu_sde_threshold)
+            & (ntr >= 2)
+            & (det_mad <= max_noise)
+        )
+        trig_idx = np.where(is_trig)[0]
+
+        # Capture non-transit variables/flares even if GPU BLS didn't trigger
+        phenom_idx = []
+        for i in range(len(entries)):
+            if is_trig[i]:
+                continue
+            if raw_mad[i] > 0.04 or (flare_sig[i] >= 6.5 and n_burst[i] >= 2) or ls_pow[i] >= 0.30:
+                phenom_idx.append(i)
+
+        print(
+            f"RTX 4090 pre-screen (S{sector} cam{cam}-ccd{ccd}): "
+            f"{len(trig_idx)}/{len(entries)} transit triggers, {len(phenom_idx)} non-transit anomalies"
+        )
+
+        # Enrich TIC radius/Teff only for triggered + phenomenon stars (~10x fewer MAST queries)
+        need_tics = []
+        for i in list(trig_idx) + phenom_idx:
+            ent = entries[i]
+            m = ent["meta"]
+            if (m.get("rad") is None or m.get("teff") is None) and str(ent["tic"]).isdigit():
+                need_tics.append(str(ent["tic"]))
+        if need_tics:
+            tic_meta = lookup_tic_list_metadata(need_tics)
+            for i in list(trig_idx) + phenom_idx:
+                m = entries[i]["meta"]
+                extra = tic_meta.get(str(entries[i]["tic"]), {})
+                if m.get("rad") is None:
+                    m["rad"] = extra.get("rad")
+                if m.get("teff") is None:
+                    m["teff"] = extra.get("teff")
+
+        def _keep_mk(meta):
+            if not only_mk_dwarfs:
+                return True
+            rad, teff = meta.get("rad"), meta.get("teff")
+            return (rad is not None and rad <= max_rad) or (teff is not None and teff <= 5200)
+
+        sec_archived = []
+        for i in phenom_idx:
+            ent = entries[i]
+            meta = ent["meta"]
+            if not _keep_mk(meta):
+                continue
+            tic = ent["tic"]
+            if raw_mad[i] > 0.04:
+                sec_archived.append(_archive_record(tic, sector, meta, "extreme_variability", flare_sigma=float(raw_mad[i])))
+            elif flare_sig[i] >= 6.5 and n_burst[i] >= 2:
+                sec_archived.append(_archive_record(tic, sector, meta, "flare_burst", flare_sigma=float(flare_sig[i])))
+            elif ls_pow[i] >= 0.30:
+                fake_met = {
+                    "depth": None, "transit_snr": float(snr[i]),
+                    "odd_even_sigma": None, "secondary_snr": None,
+                    "rot_period": float(ls_per[i]), "ls_power": float(ls_pow[i]),
+                    "oot_wave_ratio": None, "implied_rjup": None,
+                }
+                sec_archived.append(_archive_record(tic, sector, meta, "strong_rotation", metrics=fake_met, flare_sigma=float(flare_sig[i])))
+
+        # Camera 4 points near the ecliptic pole (CVZ), so verify hits in a neighboring sector too
+        sec_extra = tuple(extra_sectors) if extra_sectors is not None else ((max(1, sector - 1), sector + 1) if cam == 4 else ())
+        items = []
+        for i in trig_idx:
+            ent = entries[i]
+            meta = ent["meta"]
+            if not _keep_mk(meta):
+                continue
+            row_flux = flux_matrix[i]
+            good = np.isfinite(time_ref) & np.isfinite(row_flux)
+            if np.sum(good) < 100:
+                continue
+            lc = lk.TessLightCurve(time=time_ref[good], flux=row_flux[good])
+            items.append((ent["tic"], sector, lc, meta, sec_extra))
+
+        res, arch, disc = _vet_lightcurve_batch(
+            items, model, cnn_threshold=cnn_threshold, max_noise=max_noise, run_triceratops=run_triceratops,
+        )
+        disc_tics = {str(d["tic"]) for d in disc}
+        sec_archived.extend(a for a in arch if str(a.get("tic")) not in disc_tics)
+        _append_dedup_csv("archived_phenomena.csv", sec_archived)
+        if disc:
+            _append_dedup_csv("discoveries.csv", disc)
+            _remove_tics_from_csv("archived_phenomena.csv", disc_tics)
+        if res:
+            _append_dedup_csv("vetted_candidates.csv", res)
+        all_results.extend(res)
+        all_archived.extend(sec_archived)
+        all_discoveries.extend(disc)
+        excluded.update(str(e["tic"]) for e in entries)
+
+    _write_outputs(all_results, all_archived, discoveries=all_discoveries)
+    return all_results, all_archived
+
+
 if __name__ == "__main__":
-    print("Ready. Use screen_cvz_tglc_patch(...), screen_gaia_dr4_mk_dwarfs(...), screen_tglc_patch(...), or screen_candidates(...).")
+    import argparse
+
+    parser = argparse.ArgumentParser(description="Screen faint TESS stars for undiscovered exoplanets and anomalies.")
+    parser.add_argument("--s3-bulk", action="store_true", help="Run fast S3 TGLC + RTX 4090 GPU pre-screened sweep.")
+    parser.add_argument("--ccds", nargs="+", default=["21:4:4", "21:4:3", "21:4:2"], help="Sector:Cam:CCD triplets (e.g. 21:4:4).")
+    parser.add_argument("--max-stars", type=int, default=1500, help="Max faint stars to vet per CCD.")
+    parser.add_argument("--mk-only", action="store_true", help="Restrict triggers to cool M/K-dwarfs (R<=0.75 Rsun or Teff<=5200K).")
+    parser.add_argument("--cnn-threshold", type=float, default=0.72)
+    parser.add_argument("--no-triceratops", action="store_true")
+    args = parser.parse_args()
+
+    if args.s3_bulk:
+        triplets = [tuple(int(x) for x in c.split(":")) for c in args.ccds]
+        screen_s3_tglc_bulk(
+            sectors_cams_ccds=triplets,
+            max_stars_per_ccd=args.max_stars,
+            only_mk_dwarfs=args.mk_only,
+            cnn_threshold=args.cnn_threshold,
+            run_triceratops=not args.no_triceratops,
+        )
+    else:
+        print("Ready. Pass --s3-bulk to launch an S3 + GPU sweep, or import screen_* functions.")

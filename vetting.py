@@ -212,37 +212,69 @@ def check_centroid_shift(tic_id, sector, period, t0, duration, ra=None, dec=None
         time = time[valid_frames]
         flux_cube = flux_cube[valid_frames]
 
+        # Per-cadence spatial sky subtraction avoids background ramps swamping faint Tmag>15 dips
+        sky = np.percentile(flux_cube, 20, axis=(1, 2))[:, None, None]
+        cube_sub = flux_cube - sky
+
         phase = ((time - t0) / period + 0.5) % 1.0 - 0.5
-        half_dur = 0.5 * duration / period
-        in_tr = np.abs(phase) <= half_dur
-        oot = np.abs(phase) > max(2.0 * half_dur, 0.05)
+        dt_tr = np.abs(phase) * period
+        half_dur = 0.5 * duration
+        in_tr = dt_tr <= half_dur
+        local_oot = (dt_tr > max(1.5 * half_dur, 0.08)) & (dt_tr < 0.75)
 
-        if np.sum(in_tr) < 3 or np.sum(oot) < 20:
-            return None
+        diffs = []
+        for idx_in in np.where(in_tr)[0]:
+            near_oot = local_oot & (np.abs(time - time[idx_in]) < 0.90)
+            if np.sum(near_oot) >= 4:
+                diffs.append(np.median(cube_sub[near_oot], axis=0) - cube_sub[idx_in])
 
-        # Difference image: out-of-transit minus in-transit (positive where light dropped)
-        oot_frame = np.nanmedian(flux_cube[oot], axis=0)
-        in_frame = np.nanmedian(flux_cube[in_tr], axis=0)
-        diff_img = np.clip(oot_frame - in_frame, 0.0, None)
+        # Fall back to global OOT if transits sit right next to sector gaps
+        if len(diffs) < 3:
+            oot = np.abs(phase) > max(2.0 * half_dur / period, 0.05)
+            if np.sum(in_tr) < 3 or np.sum(oot) < 20:
+                return None
+            diff_img = np.clip(np.nanmedian(cube_sub[oot], axis=0) - np.nanmedian(cube_sub[in_tr], axis=0), 0.0, None)
+            snr_img = diff_img
+        else:
+            stack = np.stack(diffs, axis=0)
+            mean_diff = np.mean(stack, axis=0)
+            err_diff = np.std(stack, axis=0) / np.sqrt(len(diffs))
+            snr_img = np.where(err_diff > 0, np.clip(mean_diff, 0.0, None) / err_diff, 0.0)
+            diff_img = np.clip(mean_diff, 0.0, None)
 
         ny, nx = diff_img.shape
-        cy_target, cx_target = (ny - 1) / 2.0, (nx - 1) / 2.0
+        cx_target, cy_target = (nx - 1) / 2.0, (ny - 1) / 2.0
+        if ra is not None and dec is not None and tpf.wcs is not None:
+            try:
+                tx_a, ty_a = tpf.wcs.world_to_pixel(SkyCoord(float(ra), float(dec), unit=u.deg))
+                cx_target, cy_target = float(tx_a), float(ty_a)
+            except Exception:
+                pass
 
-        # Where is the brightest drop in the difference image?
-        peak_y, peak_x = np.unravel_index(np.argmax(diff_img), diff_img.shape)
-        peak_offset_px = float(np.hypot(peak_x - cx_target, peak_y - cy_target))
-
-        # Flux-weighted centroid of positive difference signal inside 5x5 core
-        yy, xx = np.mgrid[0:ny, 0:nx]
         diff_sum = float(np.sum(diff_img))
-        if diff_sum > 0:
-            diff_cx = float(np.sum(xx * diff_img) / diff_sum)
-            diff_cy = float(np.sum(yy * diff_img) / diff_sum)
-            diff_centroid_offset_px = float(np.hypot(diff_cx - cx_target, diff_cy - cy_target))
-        else:
+        if diff_sum <= 0 or float(np.max(snr_img)) < 2.0:
+            # Difference image has no positive drop signal; do not mislabel corner (0,0) as an NEB
+            peak_offset_px = 0.0
             diff_centroid_offset_px = 0.0
+        else:
+            peak_y, peak_x = np.unravel_index(np.argmax(snr_img), diff_img.shape)
+            peak_offset_px = float(np.hypot(peak_x - cx_target, peak_y - cy_target))
+
+            # Flux-weighted centroid inside 5x5 core around target pixel
+            y0, y1 = max(0, int(round(cy_target)) - 2), min(ny, int(round(cy_target)) + 3)
+            x0, x1 = max(0, int(round(cx_target)) - 2), min(nx, int(round(cx_target)) + 3)
+            core = diff_img[y0:y1, x0:x1]
+            core_sum = float(np.sum(core))
+            if core_sum > 0:
+                yy, xx = np.mgrid[y0:y1, x0:x1]
+                diff_cx = float(np.sum(xx * core) / core_sum)
+                diff_cy = float(np.sum(yy * core) / core_sum)
+                diff_centroid_offset_px = float(np.hypot(diff_cx - cx_target, diff_cy - cy_target))
+            else:
+                diff_centroid_offset_px = 0.0
 
         # Standard aperture centroid shift
+        oot = np.abs(phase) > max(2.0 * half_dur / period, 0.05)
         col_c, row_c = tpf.estimate_centroids(method="moments")
         cx = np.asarray(col_c.value, dtype=np.float64)[valid_frames]
         cy = np.asarray(row_c.value, dtype=np.float64)[valid_frames]
@@ -257,7 +289,7 @@ def check_centroid_shift(tic_id, sector, period, t0, duration, ra=None, dec=None
         else:
             shift_px, shift_sigma = 0.0, 0.0
 
-        is_neb = (peak_offset_px > 1.5) or (diff_centroid_offset_px > 1.35) or (shift_sigma > 3.5 and shift_px > 0.5)
+        is_neb = (peak_offset_px > 1.5) or (diff_centroid_offset_px > 1.25) or (shift_sigma > 3.5 and shift_px > 0.5)
         return {
             "shift_pixels": shift_px,
             "shift_sigma": shift_sigma,

@@ -27,3 +27,5 @@ undiscovered_candidate_TIC_*.png
 .tglc_cache/
 cache_*.csv
 archived_phenomena.csv
+*_gaia_background.csv
+reports/
