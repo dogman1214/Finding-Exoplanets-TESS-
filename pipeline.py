@@ -302,9 +302,17 @@ def fetch_s3_tglc_sector(
     return time_ref, flux_matrix, entries
 
 
-def fetch_s3_tglc_multisector(tic_id, gaia_id=None, max_sectors=13, cache_dir=".tglc_cache", max_workers=8):
+def fetch_s3_tglc_multisector(
+    tic_id,
+    gaia_id=None,
+    alt_gaia_id=None,
+    min_sector=1,
+    max_sectors=13,
+    cache_dir=".tglc_cache",
+    max_workers=8,
+):
     """
-    Fetch and stitch all Cycle 1-2 pre-extracted S3 TGLC sectors for a single target in ~1-3s.
+    Fetch and stitch pre-extracted S3 TGLC sectors (Cycle 1-3 up to S27) for one target in ~1-3s.
     Returns (stitched_lc, loaded_sectors) or (None, []).
     """
     from astroquery.mast import Catalogs, Tesscut
@@ -318,50 +326,78 @@ def fetch_s3_tglc_multisector(tic_id, gaia_id=None, max_sectors=13, cache_dir=".
                     gaia_id = gval
         except Exception:
             pass
-    if not gaia_id:
+    cand_gids = [str(g).strip() for g in (gaia_id, alt_gaia_id) if g and str(g).strip().isdigit()]
+    if not cand_gids:
         return None, []
 
-    try:
-        sec_tab = Tesscut.get_sectors(object_name=f"TIC {tic_id}") if str(tic_id).isdigit() else []
-    except Exception:
-        sec_tab = []
-    if len(sec_tab) == 0:
-        return None, []
+    # Fast-path: load directly from local S3 multi-sector disk cache when already populated
+    downloaded = []
+    for gid in dict.fromkeys(cand_gids):
+        out_dir = Path(cache_dir) / "s3_multi" / gid
+        if out_dir.exists():
+            cached = []
+            for fp in sorted(out_dir.glob("s*.fits")):
+                if fp.stat().st_size < 4096:
+                    continue
+                try:
+                    sec_num = int(fp.name[1:5])
+                except ValueError:
+                    continue
+                if int(min_sector) <= sec_num <= 27:
+                    cached.append((sec_num, fp))
+            if len(cached) >= 2:
+                downloaded = cached[:max_sectors]
+                break
 
-    # STScI S3 HLSP covers TESS Sectors 1-27
-    targets = [(int(r["sector"]), int(r["camera"]), int(r["ccd"])) for r in sec_tab if int(r["sector"]) <= 27][:max_sectors]
-    if not targets:
-        return None, []
+    if not downloaded:
+        try:
+            sec_tab = Tesscut.get_sectors(object_name=f"TIC {tic_id}") if str(tic_id).isdigit() else []
+        except Exception:
+            sec_tab = []
+        if len(sec_tab) == 0:
+            return None, []
 
-    out_dir = Path(cache_dir) / "s3_multi" / str(gaia_id)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    gpad = str(gaia_id).zfill(21)
-    base = "https://stpubdata.s3.amazonaws.com/"
+        # STScI S3 HLSP covers TESS Sectors 1-27
+        targets = [
+            (int(r["sector"]), int(r["camera"]), int(r["ccd"]))
+            for r in sec_tab
+            if int(min_sector) <= int(r["sector"]) <= 27
+        ][:max_sectors]
+        if not targets:
+            return None, []
 
-    sess = requests.Session()
-    adapter = requests.adapters.HTTPAdapter(pool_connections=max_workers, pool_maxsize=max_workers)
-    sess.mount("https://", adapter)
+        base = "https://stpubdata.s3.amazonaws.com/"
+        sess = requests.Session()
+        adapter = requests.adapters.HTTPAdapter(pool_connections=max_workers, pool_maxsize=max_workers)
+        sess.mount("https://", adapter)
 
-    def _fetch_one(sec_cam_ccd):
-        s, cam, ccd = sec_cam_ccd
-        dst = out_dir / f"s{s:04d}_cam{cam}_ccd{ccd}.fits"
-        if not dst.exists() or dst.stat().st_size < 4096:
-            key = (
-                f"mast/hlsp/tglc/s{s:04d}/cam{cam}-ccd{ccd}/"
-                f"{gpad[0:4]}/{gpad[4:8]}/{gpad[8:12]}/{gpad[12:16]}/"
-                f"hlsp_tglc_tess_ffi_gaiaid-{gaia_id}-s{s:04d}-cam{cam}-ccd{ccd}_tess_v1_llc.fits"
-            )
-            try:
-                r = sess.get(base + key, timeout=15)
-                if r.status_code != 200 or len(r.content) < 4096:
-                    return None
-                dst.write_bytes(r.content)
-            except Exception:
-                return None
-        return (s, dst)
+        for gid in dict.fromkeys(cand_gids):
+            out_dir = Path(cache_dir) / "s3_multi" / gid
+            out_dir.mkdir(parents=True, exist_ok=True)
+            gpad = gid.zfill(21)
 
-    with ThreadPoolExecutor(max_workers=max_workers) as pool:
-        downloaded = [res for res in pool.map(_fetch_one, targets) if res is not None]
+            def _fetch_one(sec_cam_ccd):
+                s, cam, ccd = sec_cam_ccd
+                dst = out_dir / f"s{s:04d}_cam{cam}_ccd{ccd}.fits"
+                if not dst.exists() or dst.stat().st_size < 4096:
+                    key = (
+                        f"mast/hlsp/tglc/s{s:04d}/cam{cam}-ccd{ccd}/"
+                        f"{gpad[0:4]}/{gpad[4:8]}/{gpad[8:12]}/{gpad[12:16]}/"
+                        f"hlsp_tglc_tess_ffi_gaiaid-{gid}-s{s:04d}-cam{cam}-ccd{ccd}_tess_v1_llc.fits"
+                    )
+                    try:
+                        r = sess.get(base + key, timeout=15)
+                        if r.status_code != 200 or len(r.content) < 4096:
+                            return None
+                        dst.write_bytes(r.content)
+                    except Exception:
+                        return None
+                return (s, dst)
+
+            with ThreadPoolExecutor(max_workers=max_workers) as pool:
+                downloaded = [res for res in pool.map(_fetch_one, targets) if res is not None]
+            if downloaded:
+                break
 
     lcs, loaded_secs = [], []
     for s, fp in downloaded:

@@ -4,9 +4,12 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 import csv
 import io
 import os
+import socket
 import sys
 import urllib.parse
 import urllib.request
+
+socket.setdefaulttimeout(45)
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -14,6 +17,17 @@ import pandas as pd
 import requests
 from astroquery.mast import Catalogs, Observations
 from astroquery.vizier import Vizier
+
+_orig_session_request = requests.Session.request
+
+
+def _bounded_request(self, *args, **kwargs):
+    if kwargs.get("timeout") is None:
+        kwargs["timeout"] = (20, 90)
+    return _orig_session_request(self, *args, **kwargs)
+
+
+requests.Session.request = _bounded_request
 
 from build_vetting_dataset import metrics_to_vector
 from gpu_transit_search import screen_batch_gpu
@@ -219,6 +233,8 @@ def _speculate_phenomenon(reason, meta, bls_res=None, metrics=None, cnn_score=No
         return f"High-amplitude variable {star_lbl} (MAD={flare_sigma*100:.1f}%) — check for contact binary, RR Lyrae, CV, or active pulsator"
     if reason == "strong_rotation" and metrics:
         return f"Spotted rotating {star_lbl} (P_rot={metrics['rot_period']:.2f}d, LS power={metrics['ls_power']:.2f})"
+    if reason == "neb_check_failed":
+        return "Pixel NEB cutout check timed out or lacked cadence coverage — re-check pixels before promoting"
     if reason == "multisector_collapse" and bls_res:
         sc = f"{cnn_score:.2f}" if cnn_score is not None else "?"
         return f"Single-sector signal (P={bls_res['period']:.2f}d, CNN={sc}) collapsed in multi-sector S3 stitch — likely TESS orbit-edge systematic or stochastic dip"
@@ -343,6 +359,12 @@ def _run_neb_checks(tic, sector, meta, bls_res, metrics, cnn_score=None, extra_s
     centroid_res = check_centroid_shift(
         tic, sector, bls_res["period"], bls_res["t0"], bls_res["duration"], ra=ra, dec=dec,
     )
+    if centroid_res is None:
+        print(f"TIC {tic}: archived as neb_check_failed (pixel cutout check unavailable)")
+        return False, None, _archive_record(
+            tic, sector, meta, "neb_check_failed", bls_res=bls_res, metrics=metrics,
+            cnn_score=cnn_score,
+        )
     if centroid_res and centroid_res.get("is_neb"):
         print(f"TIC {tic}: archived as Nearby Eclipsing Binary (diff_peak={centroid_res['diff_peak_offset_px']:.2f}px)")
         return False, centroid_res, _archive_record(
@@ -441,7 +463,7 @@ def _verify_eb_discovery(tic, sector, meta, bls_res, metrics, reason, extra_sect
     ra, dec = meta.get("ra"), meta.get("dec")
     n_sectors = 1 + len([x for x in extra_sectors if x != sector])
 
-    if meta.get("gaia_id") or extra_sectors:
+    if not str(meta.get("author", "")).startswith("TGLC_S3_") and (meta.get("gaia_id") or extra_sectors):
         stitched_lc, loaded_secs = fetch_s3_tglc_multisector(tic, gaia_id=meta.get("gaia_id"), max_sectors=8)
         if len(loaded_secs) >= 2:
             t_m, raw_m, det_m = clean_and_detrend(stitched_lc, max_noise=0.15)
@@ -478,28 +500,22 @@ def _finalize_candidate(tic, sector, time, detrended, meta, bls_res, metrics, cn
     ra, dec = meta.get("ra"), meta.get("dec")
     n_sectors = 1 + len([x for x in extra_sectors if x != sector])
 
-    if model is not None and (meta.get("gaia_id") or extra_sectors):
+    if model is not None and not str(meta.get("author", "")).startswith("TGLC_S3_") and (meta.get("gaia_id") or extra_sectors):
         stitched_lc, loaded_secs = fetch_s3_tglc_multisector(tic, gaia_id=meta.get("gaia_id"), max_sectors=13)
         if len(loaded_secs) >= 3:
             t_m, raw_m, det_m = clean_and_detrend(stitched_lc, max_noise=0.15)
             if t_m is not None:
+                # Test wide multi-sector BLS first (fast); only invoke TLS if BLS didn't hold up
                 bls_m = run_bls_search(t_m, det_m)
-                to_check = [(bls_m["period"], bls_m["t0"], bls_m["duration"], bls_m["snr"], bls_m["sde"])]
-                try:
-                    tls_m = run_tls_refinement(t_m, det_m, bls_period=bls_res["period"], star_radius=meta.get("rad"))
-                    to_check.append((tls_m["period"], tls_m["t0"], tls_m["duration"], tls_m["snr"], tls_m["sde"]))
-                except Exception:
-                    pass
 
-                survived = False
-                for p_c, t0_c, dur_c, snr_c, sde_c in to_check:
+                def _eval_multi(p_c, t0_c, dur_c, snr_c, sde_c):
                     met_c = compute_vetting_metrics(
                         t_m, raw_m, det_m, p_c, t0_c, dur_c,
                         bls_snr=snr_c, bls_sde=sde_c,
                         star_radius_rsun=meta.get("rad"), tmag=tmag,
                     )
                     if not passes_hard_vetting(met_c)[0]:
-                        continue
+                        return None
                     v_c = build_folded_views(t_m, det_m, p_c, t0_c, dur_c)
                     inp_c = {
                         "global_view": v_c["global_view"][np.newaxis, ..., np.newaxis],
@@ -509,15 +525,26 @@ def _finalize_candidate(tic, sector, time, detrended, meta, bls_res, metrics, cn
                     }
                     sc_c = float(model.predict(inp_c, verbose=0)[0][0])
                     if sc_c >= cnn_threshold:
-                        print(f"  [Multi-sector S3 PASS] TIC {tic}: {len(loaded_secs)} sectors -> P={p_c:.4f}d, SNR={met_c['transit_snr']:.1f}, CNN={sc_c:.3f}")
-                        time, detrended = t_m, det_m
-                        bls_res = {"period": p_c, "t0": t0_c, "duration": dur_c, "depth": met_c["depth"], "snr": snr_c, "sde": sde_c}
-                        metrics = met_c
-                        cnn_score = sc_c
-                        n_sectors = len(loaded_secs)
-                        survived = True
-                        break
-                if not survived:
+                        return (p_c, t0_c, dur_c, snr_c, sde_c, met_c, sc_c)
+                    return None
+
+                hit = _eval_multi(bls_m["period"], bls_m["t0"], bls_m["duration"], bls_m["snr"], bls_m["sde"])
+                if hit is None:
+                    try:
+                        tls_m = run_tls_refinement(t_m, det_m, bls_period=bls_res["period"], star_radius=meta.get("rad"))
+                        hit = _eval_multi(tls_m["period"], tls_m["t0"], tls_m["duration"], tls_m["snr"], tls_m["sde"])
+                    except Exception:
+                        pass
+
+                if hit is not None:
+                    p_c, t0_c, dur_c, snr_c, sde_c, met_c, sc_c = hit
+                    print(f"  [Multi-sector S3 PASS] TIC {tic}: {len(loaded_secs)} sectors -> P={p_c:.4f}d, SNR={met_c['transit_snr']:.1f}, CNN={sc_c:.3f}")
+                    time, detrended = t_m, det_m
+                    bls_res = {"period": p_c, "t0": t0_c, "duration": dur_c, "depth": met_c["depth"], "snr": snr_c, "sde": sde_c}
+                    metrics = met_c
+                    cnn_score = sc_c
+                    n_sectors = len(loaded_secs)
+                else:
                     print(f"TIC {tic}: collapsed in {len(loaded_secs)}-sector S3 check (likely TESS systematic/noise)")
                     return None, _archive_record(
                         tic, sector, meta, "multisector_collapse",
@@ -677,18 +704,7 @@ def _vet_lightcurve_batch(items, model, cnn_threshold=0.72, max_noise=0.12, run_
             if idx % 100 == 0 or idx == len(work_items):
                 print(f"  [worker progress] {idx}/{len(work_items)} (passed gates: {len(to_score)}, eb_check: {len(eb_checks)}, archived: {len(archived)})")
 
-    discoveries = []
-    for eb in eb_checks:
-        disc, eb_arch = _verify_eb_discovery(
-            eb["tic"], eb["sector"], eb["meta"], eb["bls_res"], eb["metrics"],
-            eb["reason"], extra_sectors=eb["extra_sectors"],
-        )
-        if disc is not None:
-            discoveries.append(disc)
-        elif eb_arch is not None:
-            archived.append(eb_arch)
-
-    results = []
+    discoveries, results = [], []
     if to_score:
         batch_inputs = {
             "global_view": np.stack([s["views"]["global_view"] for s in to_score])[..., np.newaxis],
@@ -714,6 +730,16 @@ def _vet_lightcurve_batch(items, model, cnn_threshold=0.72, max_noise=0.12, run_
                 results.append(cand)
             elif arch:
                 archived.append(arch)
+
+    for eb in eb_checks:
+        disc, eb_arch = _verify_eb_discovery(
+            eb["tic"], eb["sector"], eb["meta"], eb["bls_res"], eb["metrics"],
+            eb["reason"], extra_sectors=eb["extra_sectors"],
+        )
+        if disc is not None:
+            discoveries.append(disc)
+        elif eb_arch is not None:
+            archived.append(eb_arch)
 
     return results, archived, discoveries
 
@@ -915,6 +941,44 @@ def export_rnaas_reports(csv_path="vetted_candidates.csv", out_dir="reports"):
     return paths
 
 
+def _followup_record(cand):
+    """Build a ground follow-up queue entry for vetted faint-star candidates."""
+    reasons = []
+    tmag = cand.get("tmag")
+    rjup = cand.get("implied_rjup")
+    fpp = cand.get("fpp")
+    if tmag is not None and np.isfinite(tmag) and float(tmag) > 13.5:
+        reasons.append(f"faint host (Tmag={float(tmag):.2f}) needs seeing-limited (~2\") transit check against sub-pixel blends")
+    if rjup is not None and np.isfinite(rjup) and float(rjup) >= 1.7:
+        reasons.append(f"large implied radius ({float(rjup):.2f} R_Jup): distinguish bloated HJ/BD vs grazing EB")
+    if fpp is None or (isinstance(fpp, float) and not np.isfinite(fpp)):
+        reasons.append("TRICERATOPS FPP pending")
+    if cand.get("notes"):
+        reasons.append(str(cand["notes"]))
+
+    cnn = float(cand.get("cnn_score") or 0.0)
+    snr = float(cand.get("bls_snr") or 0.0)
+    priority = "high" if (cnn >= 0.90 and snr >= 15.0) else "medium"
+    return {
+        "tic": str(cand.get("tic", "")),
+        "sector": cand.get("sector"),
+        "tmag": tmag,
+        "ra": cand.get("ra"),
+        "dec": cand.get("dec"),
+        "bls_period": cand.get("bls_period"),
+        "bls_t0": cand.get("bls_t0"),
+        "bls_duration": cand.get("bls_duration"),
+        "bls_depth": cand.get("bls_depth"),
+        "bls_snr": snr,
+        "cnn_score": cnn,
+        "implied_rjup": rjup,
+        "n_sectors": cand.get("n_sectors", 1),
+        "priority": priority,
+        "status": "pending",
+        "followup_reason": "; ".join(reasons) if reasons else "standard CTOI ground confirmation",
+    }
+
+
 def _write_outputs(results, archived, discoveries=None):
     disc_tics = set()
     if discoveries:
@@ -932,7 +996,9 @@ def _write_outputs(results, archived, discoveries=None):
         for cand in results:
             cand.setdefault("report_path", _write_candidate_report(cand))
         total_cand = _append_dedup_csv("vetted_candidates.csv", results)
-        print(f"\nDone. Saved {len(results)} vetted candidates -> vetted_candidates.csv & reports/ (total saved: {total_cand})")
+        followup_rows = [_followup_record(c) for c in results]
+        total_fu = _append_dedup_csv("ground_followup.csv", followup_rows)
+        print(f"\nDone. Saved {len(results)} vetted candidates -> vetted_candidates.csv & reports/ (total saved: {total_cand}; ground_followup.csv: {total_fu})")
     else:
         print("\nDone. No new candidates cleared all vetting gates.")
 
@@ -958,6 +1024,12 @@ def screen_tglc_patch(
     excluded = fetch_known_systems(exclude_ebs=True)
     if os.path.exists("vetting_dataset.npz"):
         excluded.update(str(t) for t in np.load("vetting_dataset.npz")["tics"])
+    for done_csv in ("archived_phenomena.csv", "discoveries.csv", "vetted_candidates.csv"):
+        if os.path.exists(done_csv):
+            try:
+                excluded.update(pd.read_csv(done_csv)["tic"].astype(str))
+            except Exception:
+                pass
 
     stars = fetch_tglc_patch(
         center_target=center_target,
@@ -1009,6 +1081,12 @@ def screen_cvz_tglc_patch(
     excluded = fetch_known_systems(exclude_ebs=True)
     if os.path.exists("vetting_dataset.npz"):
         excluded.update(str(t) for t in np.load("vetting_dataset.npz")["tics"])
+    for done_csv in ("archived_phenomena.csv", "discoveries.csv", "vetted_candidates.csv"):
+        if os.path.exists(done_csv):
+            try:
+                excluded.update(pd.read_csv(done_csv)["tic"].astype(str))
+            except Exception:
+                pass
 
     grouped = {}
     for sec in sectors:
@@ -1105,21 +1183,24 @@ def screen_candidates(
 def screen_gaia_dr4_mk_dwarfs(
     ra_deg=270.0,
     dec_deg=66.5,
-    radius_deg=5.0,
-    min_gmag=15.0,
+    radius_deg=18.0,
+    min_gmag=14.8,
     max_gmag=17.2,
     min_bp_rp=1.80,
     min_gal_lat=18.0,
-    max_targets=25,
-    stitch_sectors=False,
-    cnn_threshold=0.70,
+    max_targets=300,
+    stitch_sectors=True,
+    min_sector=14,
+    max_sectors=13,
+    cnn_threshold=0.72,
     max_noise=0.12,
     run_triceratops=True,
 ):
     """
-    Query Gaia DR4 for clean, off-plane, nearby faint M/K-dwarfs (e.g. in the Northern or Southern CVZ)
-    and vet stitched multi-sector TGLC light curves for undiscovered transits and anomalies.
+    Query Gaia DR4 for clean, off-plane, nearby faint M/K-dwarfs (e.g. Northern or Southern CVZ),
+    pull stitched multi-sector S3 TGLC light curves in parallel, and vet with multi-core BLS + CNN.
     """
+    from concurrent.futures import ThreadPoolExecutor
     from astroquery.gaia import Gaia
     from astropy.coordinates import SkyCoord
     import astropy.units as u
@@ -1128,6 +1209,18 @@ def screen_gaia_dr4_mk_dwarfs(
     excluded = fetch_known_systems(exclude_ebs=True)
     if os.path.exists("vetting_dataset.npz"):
         excluded.update(str(t) for t in np.load("vetting_dataset.npz")["tics"])
+    for done_csv in ("archived_phenomena.csv", "discoveries.csv", "vetted_candidates.csv"):
+        if os.path.exists(done_csv):
+            try:
+                excluded.update(pd.read_csv(done_csv)["tic"].astype(str))
+            except Exception:
+                pass
+    for done_csv in ("archived_phenomena.csv", "discoveries.csv", "vetted_candidates.csv"):
+        if os.path.exists(done_csv):
+            try:
+                excluded.update(pd.read_csv(done_csv)["tic"].astype(str))
+            except Exception:
+                pass
 
     q = f"""
         SELECT TOP {int(max_targets * 3)}
@@ -1139,64 +1232,90 @@ def screen_gaia_dr4_mk_dwarfs(
           AND bp_rp >= {float(min_bp_rp)}
           AND parallax BETWEEN 5.0 AND 50.0
           AND ruwe < 1.25
+        ORDER BY parallax DESC
     """
     print(f"Querying Gaia DR4 around ({ra_deg}, {dec_deg}) r={radius_deg}deg for faint M/K-dwarfs...")
     rows = Gaia.launch_job_async(q).get_results()
-    print(f"Gaia DR4 returned {len(rows)} clean faint M/K-dwarfs")
+    print(f"Gaia DR4 returned {len(rows)} clean faint M/K-dwarfs; cross-matching TIC catalog...")
 
-    results, archived, discoveries = [], [], []
-    checked = 0
-    for row in rows:
-        if checked >= max_targets:
-            break
+    def _resolve_tic(row):
         ra, dec = float(row["ra"]), float(row["dec"])
         try:
             near = Catalogs.query_region(SkyCoord(ra, dec, unit=u.deg), radius=5 * u.arcsec, catalog="Tic")
             if len(near) == 0:
-                continue
+                return None
             tic = str(near[0]["ID"]).strip()
+            if not tic.isdigit() or tic in excluded:
+                return None
             tmag = float(near[0]["Tmag"]) if np.isfinite(near[0]["Tmag"]) else float(row["phot_g_mean_mag"])
+            if not (13.4 <= tmag <= 16.2):
+                return None
             rad = float(near[0]["rad"]) if np.isfinite(near[0]["rad"]) else None
+            if rad is not None and rad > 0.75:
+                return None
             teff = float(near[0]["Teff"]) if np.isfinite(near[0]["Teff"]) else None
+            tic_gaia = str(near[0]["GAIA"]).strip() if "GAIA" in near.colnames else None
+            return {
+                "tic": tic,
+                "tmag": tmag,
+                "rad": rad,
+                "teff": teff,
+                "ra": ra,
+                "dec": dec,
+                "gaia_id": tic_gaia if (tic_gaia and tic_gaia.isdigit()) else str(row["source_id"]),
+                "alt_gaia_id": str(row["source_id"]),
+                "dist_pc": 1000.0 / float(row["parallax"]),
+                "bp_rp": float(row["bp_rp"]),
+            }
         except Exception:
-            continue
+            return None
 
-        if not tic.isdigit() or tic in excluded:
-            continue
-        if not (13.4 <= tmag <= 16.2):
-            continue
-        if rad is not None and rad > 0.75:
-            continue
+    matched = []
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for res in pool.map(_resolve_tic, rows):
+            if res is not None:
+                matched.append(res)
+                if len(matched) >= max_targets:
+                    break
 
-        checked += 1
-        dist_pc = 1000.0 / float(row["parallax"])
-        print(f"[{checked}/{max_targets}] TIC {tic} (G={float(row['phot_g_mean_mag']):.2f}, Tmag={tmag:.2f}, d={dist_pc:.0f}pc, bp_rp={float(row['bp_rp']):.2f})...")
-        lc, meta = fetch_lightcurve(tic, stitch_sectors=stitch_sectors, allow_tglc=True)
-        if lc is None:
-            continue
-        meta.setdefault("tmag", tmag)
-        if meta.get("rad") is None:
-            meta["rad"] = rad
-        if meta.get("teff") is None:
-            meta["teff"] = teff
-        meta["ra"], meta["dec"] = ra, dec
-        sector = int(meta.get("sector") or 14)
-
-        cand, arch, disc = _vet_single_lightcurve(
-            tic, sector, lc, meta, model,
-            cnn_threshold=cnn_threshold, max_noise=max_noise, run_triceratops=run_triceratops,
+    print(f"Matched {len(matched)} unsearched faint M/K-dwarfs (Tmag 13.4-16.2); pulling multi-sector S3 curves...")
+    items = []
+    for idx, m in enumerate(matched, 1):
+        tic = m["tic"]
+        sec_cap = max_sectors if stitch_sectors else 1
+        stitched, loaded_secs = fetch_s3_tglc_multisector(
+            tic, gaia_id=m["gaia_id"], alt_gaia_id=m["alt_gaia_id"],
+            min_sector=min_sector, max_sectors=sec_cap,
         )
-        if cand:
-            results.append(cand)
-            _append_dedup_csv("vetted_candidates.csv", [cand])
-        elif disc:
-            discoveries.append(disc)
-            _append_dedup_csv("discoveries.csv", [disc])
-            _remove_tics_from_csv("archived_phenomena.csv", [disc["tic"]])
-        elif arch:
-            archived.append(arch)
-            _append_dedup_csv("archived_phenomena.csv", [arch])
+        if stitched is None and min_sector > 1:
+            stitched, loaded_secs = fetch_s3_tglc_multisector(
+                tic, gaia_id=m["gaia_id"], alt_gaia_id=m["alt_gaia_id"],
+                min_sector=1, max_sectors=sec_cap,
+            )
+        if stitched is None:
+            continue
 
+        primary_sec = loaded_secs[len(loaded_secs) // 2]
+        meta = {
+            "tmag": m["tmag"], "rad": m["rad"], "teff": m["teff"],
+            "ra": m["ra"], "dec": m["dec"], "gaia_id": m["gaia_id"],
+            "sector": primary_sec, "author": f"TGLC_S3_{len(loaded_secs)}s",
+        }
+        items.append((tic, primary_sec, stitched, meta, tuple(loaded_secs[:3])))
+        if idx % 25 == 0 or idx == len(matched):
+            print(f"  [S3 M-dwarf fetch] {idx}/{len(matched)} checked, {len(items)} stitched curves ready")
+
+    results, archived, discoveries = _vet_lightcurve_batch(
+        items, model, cnn_threshold=cnn_threshold, max_noise=max_noise, run_triceratops=run_triceratops,
+    )
+    disc_tics = {str(d["tic"]) for d in discoveries}
+    archived = [a for a in archived if str(a.get("tic")) not in disc_tics]
+    _append_dedup_csv("archived_phenomena.csv", archived)
+    if discoveries:
+        _append_dedup_csv("discoveries.csv", discoveries)
+        _remove_tics_from_csv("archived_phenomena.csv", disc_tics)
+    if results:
+        _append_dedup_csv("vetted_candidates.csv", results)
     _write_outputs(results, archived, discoveries=discoveries)
     return results, archived
 
@@ -1226,6 +1345,12 @@ def screen_s3_tglc_bulk(
     excluded = fetch_known_systems(exclude_ebs=True)
     if os.path.exists("vetting_dataset.npz"):
         excluded.update(str(t) for t in np.load("vetting_dataset.npz")["tics"])
+    for done_csv in ("archived_phenomena.csv", "discoveries.csv", "vetted_candidates.csv"):
+        if os.path.exists(done_csv):
+            try:
+                excluded.update(pd.read_csv(done_csv)["tic"].astype(str))
+            except Exception:
+                pass
 
     all_results, all_archived, all_discoveries = [], [], []
 
@@ -1358,8 +1483,12 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description="Screen faint TESS stars for undiscovered exoplanets and anomalies.")
     parser.add_argument("--s3-bulk", action="store_true", help="Run fast S3 TGLC + RTX 4090 GPU pre-screened sweep.")
+    parser.add_argument("--gaia-mk", action="store_true", help="Sweep clean off-plane Gaia DR4 M/K-dwarfs across stitched S3 sectors.")
+    parser.add_argument("--ra", type=float, default=270.0)
+    parser.add_argument("--dec", type=float, default=66.5)
+    parser.add_argument("--radius", type=float, default=18.0)
     parser.add_argument("--ccds", nargs="+", default=["21:4:4", "21:4:3", "21:4:2"], help="Sector:Cam:CCD triplets (e.g. 21:4:4).")
-    parser.add_argument("--max-stars", type=int, default=1500, help="Max faint stars to vet per CCD.")
+    parser.add_argument("--max-stars", type=int, default=1500, help="Max faint stars to vet per CCD or Gaia query.")
     parser.add_argument("--mk-only", action="store_true", help="Restrict triggers to cool M/K-dwarfs (R<=0.75 Rsun or Teff<=5200K).")
     parser.add_argument("--cnn-threshold", type=float, default=0.72)
     parser.add_argument("--no-triceratops", action="store_true")
@@ -1374,5 +1503,14 @@ if __name__ == "__main__":
             cnn_threshold=args.cnn_threshold,
             run_triceratops=not args.no_triceratops,
         )
+    elif args.gaia_mk:
+        screen_gaia_dr4_mk_dwarfs(
+            ra_deg=args.ra,
+            dec_deg=args.dec,
+            radius_deg=args.radius,
+            max_targets=args.max_stars,
+            cnn_threshold=args.cnn_threshold,
+            run_triceratops=not args.no_triceratops,
+        )
     else:
-        print("Ready. Pass --s3-bulk to launch an S3 + GPU sweep, or import screen_* functions.")
+        print("Ready. Pass --s3-bulk or --gaia-mk to launch a sweep, or import screen_* functions.")

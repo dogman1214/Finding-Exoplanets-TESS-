@@ -183,25 +183,35 @@ def check_centroid_shift(tic_id, sector, period, t0, duration, ra=None, dec=None
     """
     import lightkurve as lk
     from astropy.coordinates import SkyCoord
+    from astroquery.mast import Tesscut
     import astropy.units as u
 
     try:
         tpf = None
-        is_numeric_tic = str(tic_id).strip().isdigit()
-        if is_numeric_tic:
-            tpf_search = lk.search_targetpixelfile(f"TIC {tic_id}", sector=sector, author=("SPOC", "TESS-SPOC"))
-            if len(tpf_search) > 0:
-                tpf = tpf_search[0].download()
+        has_coords = (ra is not None and dec is not None
+                      and np.isfinite(float(ra)) and np.isfinite(float(dec)))
+        if has_coords:
+            coord = SkyCoord(float(ra), float(dec), unit=u.deg)
+            hduls = Tesscut.get_cutouts(coordinates=coord, size=11, sector=sector)
+            if len(hduls) > 0:
+                tpf = lk.TessTargetPixelFile(hduls[0])
 
         if tpf is None:
+            is_numeric_tic = str(tic_id).strip().isdigit()
             if is_numeric_tic:
-                cut_search = lk.search_tesscut(f"TIC {tic_id}", sector=sector)
-            elif ra is not None and dec is not None:
-                cut_search = lk.search_tesscut(SkyCoord(float(ra), float(dec), unit=u.deg), sector=sector)
-            else:
-                cut_search = []
-            if len(cut_search) > 0:
-                tpf = cut_search[0].download(cutout_size=11)
+                tpf_search = lk.search_targetpixelfile(f"TIC {tic_id}", sector=sector, author=("SPOC", "TESS-SPOC"))
+                if len(tpf_search) > 0:
+                    tpf = tpf_search[0].download()
+
+            if tpf is None:
+                if is_numeric_tic:
+                    cut_search = lk.search_tesscut(f"TIC {tic_id}", sector=sector)
+                elif has_coords:
+                    cut_search = lk.search_tesscut(SkyCoord(float(ra), float(dec), unit=u.deg), sector=sector)
+                else:
+                    cut_search = []
+                if len(cut_search) > 0:
+                    tpf = cut_search[0].download(cutout_size=11)
 
         if tpf is None:
             return None
@@ -303,18 +313,71 @@ def check_centroid_shift(tic_id, sector, period, t0, duration, ra=None, dec=None
 
 def run_triceratops_vetting(tic_id, sectors, time, flux, period, t0, transit_depth):
     """Run TRICERATOPS Bayesian validation to get FPP and NFPP for RNAAS-grade vetting."""
+    import lightkurve as lk
+    from astropy.coordinates import SkyCoord
+    from astroquery.mast import Tesscut
+    import astropy.units as u
     import triceratops.triceratops as tr
 
     phase = ((time - t0) / period + 0.5) % 1.0 - 0.5
     mask = np.abs(phase) < 0.25
+    ph_m = phase[mask] * period
+    fl_m = flux[mask]
+
+    # Phase-bin long multi-sector curves down to <=160 points so MC sampling stays under ~2 minutes
+    if len(ph_m) > 220:
+        edges = np.linspace(-0.25 * period, 0.25 * period, 161)
+        bx, by, be = [], [], []
+        for idx in range(len(edges) - 1):
+            in_b = (ph_m >= edges[idx]) & (ph_m < edges[idx + 1]) & np.isfinite(fl_m)
+            if np.sum(in_b) >= 2:
+                bx.append(0.5 * (edges[idx] + edges[idx + 1]))
+                by.append(float(np.median(fl_m[in_b])))
+                be.append(float(median_abs_deviation(fl_m[in_b], scale="normal") / np.sqrt(np.sum(in_b))))
+        t_eval = np.asarray(bx, dtype=np.float64)
+        f_eval = np.asarray(by, dtype=np.float64)
+        pos_be = [e for e in be if np.isfinite(e) and e > 0]
+        err_eval = float(np.median(pos_be)) if pos_be else float(median_abs_deviation(flux, scale="normal"))
+    else:
+        t_eval = ph_m
+        f_eval = fl_m
+        err_eval = float(median_abs_deviation(flux, scale="normal"))
+
     dt = float(np.median(np.diff(np.sort(time))))
-    target = tr.target(ID=int(tic_id), sectors=list(sectors))
+    sec_list = [int(s) for s in sectors]
+    orig_search = lk.search_tesscut
+    try:
+        lk.search_tesscut = lambda *a, **kw: []
+        target = tr.target(ID=int(tic_id), sectors=sec_list)
+    finally:
+        lk.search_tesscut = orig_search
+
+    # Populate pixel coords and 3x3 aperture depths directly via Tesscut (avoids MAST Portal hangs)
+    if getattr(target, "stars", None) is not None and len(target.stars) > 0:
+        coord0 = SkyCoord(float(target.stars["ra"].iloc[0]), float(target.stars["dec"].iloc[0]), unit=u.deg)
+        star_coords = SkyCoord(target.stars["ra"].values, target.stars["dec"].values, unit=u.deg)
+        pix_list, ap_list = [], []
+        for sec in sec_list:
+            hduls = Tesscut.get_cutouts(coordinates=coord0, size=11, sector=sec)
+            if not hduls:
+                continue
+            tpf = lk.TessTargetPixelFile(hduls[0])
+            sx, sy = tpf.wcs.world_to_pixel(star_coords)
+            pix_list.append(np.column_stack([tpf.column + sx, tpf.row + sy]))
+            tx, ty = tpf.wcs.world_to_pixel(coord0)
+            iy, ix = int(round(float(ty))), int(round(float(tx)))
+            ap_list.append(np.array([[tpf.column + ix + dx, tpf.row + iy + dy] for dx in (-1, 0, 1) for dy in (-1, 0, 1)]))
+        if pix_list:
+            target.pix_coords = pix_list
+            target.calc_depths(tdepth=float(transit_depth), all_ap_pixels=ap_list)
+
     target.calc_probs(
-        time=phase[mask] * period,
-        flux_0=flux[mask],
-        flux_err_0=float(median_abs_deviation(flux, scale="normal")),
+        time=t_eval,
+        flux_0=f_eval,
+        flux_err_0=err_eval,
         P_orb=float(period),
         exptime=max(dt, 0.00139),
+        verbose=0,
     )
     return {
         "FPP": float(target.FPP),

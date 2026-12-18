@@ -29,3 +29,5 @@ cache_*.csv
 archived_phenomena.csv
 *_gaia_background.csv
 reports/
+ground_followup.csv
+discoveries.csv
