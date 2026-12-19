@@ -3,7 +3,7 @@ from astropy.timeseries import BoxLeastSquares, LombScargle
 from scipy.stats import median_abs_deviation
 
 
-def run_bls_search(time, flux, min_period=0.4, max_period=None):
+def run_bls_search(time, flux, min_period=0.4, max_period=None, period_hint=None):
     """Fast Box Least Squares search to grab the strongest periodic transit candidate."""
     baseline = float(time.max() - time.min())
     if max_period is None:
@@ -11,9 +11,19 @@ def run_bls_search(time, flux, min_period=0.4, max_period=None):
 
     dy = np.full_like(flux, max(float(median_abs_deviation(flux, scale="normal")), 1e-5))
     bls = BoxLeastSquares(time, flux, dy=dy)
-    # Frequency/period grid dense enough not to miss short transits
-    n_periods = min(5000, max(1200, int(baseline * 150)))
-    periods = np.linspace(min_period, max_period, n_periods)
+    # When GPU BLS already localized a period, refine tightly around P, P/2, and 2P instead of a 4,000-pt grid
+    if period_hint is not None and period_hint > 0:
+        grids = []
+        for mult, count in ((0.5, 160), (1.0, 320), (2.0, 160)):
+            c = float(period_hint) * mult
+            lo = max(min_period, c * 0.93)
+            hi = min(max_period, c * 1.07)
+            if hi > lo + 1e-4:
+                grids.append(np.linspace(lo, hi, count))
+        periods = np.unique(np.concatenate(grids)) if grids else np.linspace(min_period, max_period, 1200)
+    else:
+        n_periods = min(5000, max(1200, int(baseline * 150)))
+        periods = np.linspace(min_period, max_period, n_periods)
     durations = np.linspace(0.03, min(0.28, min_period * 0.4), 10)
 
     res = bls.power(periods, durations, objective="snr")

@@ -468,13 +468,15 @@ def _verify_eb_discovery(tic, sector, meta, bls_res, metrics, reason, extra_sect
         if len(loaded_secs) >= 2:
             t_m, raw_m, det_m = clean_and_detrend(stitched_lc, max_noise=0.15)
             if t_m is not None:
+                bls_m = run_bls_search(t_m, det_m, period_hint=bls_res["period"])
                 met_m = compute_vetting_metrics(
-                    t_m, raw_m, det_m, bls_res["period"], bls_res["t0"], bls_res["duration"],
-                    bls_snr=bls_res["snr"], bls_sde=bls_res["sde"],
+                    t_m, raw_m, det_m, bls_m["period"], bls_m["t0"], bls_m["duration"],
+                    bls_snr=bls_m["snr"], bls_sde=bls_m["sde"],
                     star_radius_rsun=meta.get("rad"), tmag=meta.get("tmag"),
                 )
                 if met_m["transit_snr"] < 8.0 or met_m["n_transits"] < 2:
                     return None, _archive_record(tic, sector, meta, "multisector_collapse", bls_res=bls_res, metrics=metrics)
+                bls_res = bls_m
                 metrics = met_m
                 n_sectors = len(loaded_secs)
 
@@ -483,7 +485,11 @@ def _verify_eb_discovery(tic, sector, meta, bls_res, metrics, reason, extra_sect
     )
     if not ok_neb:
         return None, neb_arch
-    if centroid_res is None:
+    # Reject no-signal/empty difference images (0.0 px diff peak indicates background/systematic artifact)
+    if centroid_res is None or (
+        centroid_res.get("diff_peak_offset_px", 0.0) == 0.0
+        and centroid_res.get("diff_centroid_offset_px", 0.0) == 0.0
+    ):
         return None, _archive_record(tic, sector, meta, reason, bls_res=bls_res, metrics=metrics)
 
     if _is_cataloged_vsx(ra, dec):
@@ -641,7 +647,8 @@ def _bls_fold_worker(item):
     """Run detrend -> BLS -> physical gates -> folding inside a CPU worker (no TF loaded)."""
     import lightkurve as lk
 
-    tic, sector, time_arr, flux_arr, meta, extra_sectors, max_noise = item
+    tic, sector, time_arr, flux_arr, meta, extra_sectors, max_noise = item[:7]
+    period_hint = item[7] if len(item) > 7 else None
     try:
         lc = lk.TessLightCurve(time=time_arr, flux=flux_arr)
         time, raw_norm, detrended = clean_and_detrend(lc, max_noise=max_noise)
@@ -649,7 +656,7 @@ def _bls_fold_worker(item):
             arch = _check_non_transit_phenomena(tic, sector, lc, meta)
             return ("archive", arch) if arch else ("skip", None)
 
-        bls_res = run_bls_search(time, detrended)
+        bls_res = run_bls_search(time, detrended, period_hint=period_hint)
         if bls_res["snr"] < 5.0:
             arch = _check_non_transit_phenomena(tic, sector, lc, meta, time, raw_norm, detrended, bls_res)
             return ("archive", arch) if arch else ("skip", None)
@@ -686,8 +693,17 @@ def _vet_lightcurve_batch(items, model, cnn_threshold=0.72, max_noise=0.12, run_
     if max_workers is None:
         max_workers = min(12, max(2, (os.cpu_count() or 4) // 2))
 
-    work_items = [(tic, sec, np.asarray(lc.time.value, dtype=np.float64), np.asarray(lc.flux.value, dtype=np.float64), meta, extra_secs, max_noise)
-                  for tic, sec, lc, meta, extra_secs in items]
+    work_items = []
+    for entry in items:
+        if len(entry) >= 6:
+            tic, sec, lc, meta, extra_secs, p_hint = entry[:6]
+        else:
+            tic, sec, lc, meta, extra_secs = entry
+            p_hint = None
+        work_items.append((
+            tic, sec, np.asarray(lc.time.value, dtype=np.float64),
+            np.asarray(lc.flux.value, dtype=np.float64), meta, extra_secs, max_noise, p_hint,
+        ))
 
     archived, to_score, eb_checks = [], [], []
     print(f"Running {max_workers}-core BLS & physical vetting across {len(work_items)} stars...")
@@ -793,7 +809,7 @@ def _remove_tics_from_csv(path, tics_to_remove):
     if not tics_to_remove or not os.path.exists(path):
         return
     remove_set = {str(t) for t in tics_to_remove}
-    df = pd.read_csv(path)
+    df = pd.read_csv(path, dtype={"tic": str, "gaia_id": str})
     if df.empty or "tic" not in df.columns:
         return
     kept = df[~df["tic"].astype(str).isin(remove_set)]
@@ -806,7 +822,7 @@ def _append_dedup_csv(path, new_rows):
         return 0
     new_df = pd.DataFrame(new_rows)
     if os.path.exists(path):
-        old_df = pd.read_csv(path)
+        old_df = pd.read_csv(path, dtype={"tic": str, "gaia_id": str})
         frames = [df.dropna(axis=1, how="all") for df in (old_df, new_df) if not df.dropna(axis=1, how="all").empty]
         combined = pd.concat(frames, ignore_index=True) if frames else new_df
     else:
@@ -1215,27 +1231,37 @@ def screen_gaia_dr4_mk_dwarfs(
                 excluded.update(pd.read_csv(done_csv)["tic"].astype(str))
             except Exception:
                 pass
-    for done_csv in ("archived_phenomena.csv", "discoveries.csv", "vetted_candidates.csv"):
-        if os.path.exists(done_csv):
-            try:
-                excluded.update(pd.read_csv(done_csv)["tic"].astype(str))
-            except Exception:
-                pass
 
-    q = f"""
+    def _build_gaia_q(table_name):
+        # Avoid server-side ORDER BY on wide cones so ESA TAP finishes in ~2s; sort locally in Python
+        return f"""
         SELECT TOP {int(max_targets * 3)}
             source_id, ra, dec, b, ecl_lat, phot_g_mean_mag, bp_rp, parallax, ruwe
-        FROM gaiadr4.gaia_source
+        FROM {table_name}
         WHERE CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {float(ra_deg)}, {float(dec_deg)}, {float(radius_deg)})) = 1
           AND abs(b) >= {float(min_gal_lat)}
           AND phot_g_mean_mag BETWEEN {float(min_gmag)} AND {float(max_gmag)}
           AND bp_rp >= {float(min_bp_rp)}
           AND parallax BETWEEN 5.0 AND 50.0
           AND ruwe < 1.25
-        ORDER BY parallax DESC
-    """
-    print(f"Querying Gaia DR4 around ({ra_deg}, {dec_deg}) r={radius_deg}deg for faint M/K-dwarfs...")
-    rows = Gaia.launch_job_async(q).get_results()
+        """
+
+    print(f"Querying Gaia around ({ra_deg}, {dec_deg}) r={radius_deg}deg for faint M/K-dwarfs...")
+    rows = None
+    for tbl in ("gaiadr4.gaia_source", "gaiadr3.gaia_source"):
+        q = _build_gaia_q(tbl)
+        for runner in (Gaia.launch_job, Gaia.launch_job_async):
+            try:
+                rows = runner(q).get_results()
+                if rows is not None and len(rows) > 0:
+                    break
+            except Exception:
+                rows = None
+        if rows is not None and len(rows) > 0:
+            break
+    if rows is None or len(rows) == 0:
+        raise RuntimeError("Gaia TAP query returned no rows or timed out across DR4/DR3.")
+    rows.sort("parallax", reverse=True)
     print(f"Gaia DR4 returned {len(rows)} clean faint M/K-dwarfs; cross-matching TIC catalog...")
 
     def _resolve_tic(row):
@@ -1327,7 +1353,7 @@ def screen_s3_tglc_bulk(
     max_tmag=16.0,
     only_mk_dwarfs=False,
     max_rad=0.75,
-    gpu_snr_threshold=4.9,
+    gpu_snr_threshold=5.4,
     gpu_sde_threshold=3.5,
     cnn_threshold=0.72,
     max_noise=0.12,
@@ -1370,6 +1396,7 @@ def screen_s3_tglc_bulk(
 
         gpu_res = screen_batch_gpu(time_ref, flux_matrix)
         snr = gpu_res["best_snr"]
+        per_gpu = gpu_res["best_period"]
         sde = gpu_res["best_sde"]
         ntr = gpu_res["n_transits"]
         det_mad = gpu_res["det_mad"]
@@ -1456,7 +1483,7 @@ def screen_s3_tglc_bulk(
             if np.sum(good) < 100:
                 continue
             lc = lk.TessLightCurve(time=time_ref[good], flux=row_flux[good])
-            items.append((ent["tic"], sector, lc, meta, sec_extra))
+            items.append((ent["tic"], sector, lc, meta, sec_extra, float(per_gpu[i])))
 
         res, arch, disc = _vet_lightcurve_batch(
             items, model, cnn_threshold=cnn_threshold, max_noise=max_noise, run_triceratops=run_triceratops,
@@ -1491,6 +1518,12 @@ if __name__ == "__main__":
     parser.add_argument("--max-stars", type=int, default=1500, help="Max faint stars to vet per CCD or Gaia query.")
     parser.add_argument("--mk-only", action="store_true", help="Restrict triggers to cool M/K-dwarfs (R<=0.75 Rsun or Teff<=5200K).")
     parser.add_argument("--cnn-threshold", type=float, default=0.72)
+    parser.add_argument("--gpu-snr", type=float, default=5.4)
+    parser.add_argument("--min-bp-rp", type=float, default=1.60)
+    parser.add_argument("--min-gmag", type=float, default=14.4)
+    parser.add_argument("--max-gmag", type=float, default=17.2)
+    parser.add_argument("--min-sector", type=int, default=14)
+    parser.add_argument("--max-sectors", type=int, default=13)
     parser.add_argument("--no-triceratops", action="store_true")
     args = parser.parse_args()
 
@@ -1500,6 +1533,7 @@ if __name__ == "__main__":
             sectors_cams_ccds=triplets,
             max_stars_per_ccd=args.max_stars,
             only_mk_dwarfs=args.mk_only,
+            gpu_snr_threshold=args.gpu_snr,
             cnn_threshold=args.cnn_threshold,
             run_triceratops=not args.no_triceratops,
         )
@@ -1508,7 +1542,12 @@ if __name__ == "__main__":
             ra_deg=args.ra,
             dec_deg=args.dec,
             radius_deg=args.radius,
+            min_gmag=args.min_gmag,
+            max_gmag=args.max_gmag,
+            min_bp_rp=args.min_bp_rp,
             max_targets=args.max_stars,
+            min_sector=args.min_sector,
+            max_sectors=args.max_sectors,
             cnn_threshold=args.cnn_threshold,
             run_triceratops=not args.no_triceratops,
         )

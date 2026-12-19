@@ -312,7 +312,7 @@ def fetch_s3_tglc_multisector(
     max_workers=8,
 ):
     """
-    Fetch and stitch pre-extracted S3 TGLC sectors (Cycle 1-3 up to S27) for one target in ~1-3s.
+    Fetch and stitch pre-extracted S3 TGLC sectors (Cycle 1-4, Sectors 1-55) for one target in ~1-3s.
     Returns (stitched_lc, loaded_sectors) or (None, []).
     """
     from astroquery.mast import Catalogs, Tesscut
@@ -343,7 +343,7 @@ def fetch_s3_tglc_multisector(
                     sec_num = int(fp.name[1:5])
                 except ValueError:
                     continue
-                if int(min_sector) <= sec_num <= 27:
+                if int(min_sector) <= sec_num <= 55:
                     cached.append((sec_num, fp))
             if len(cached) >= 2:
                 downloaded = cached[:max_sectors]
@@ -357,11 +357,11 @@ def fetch_s3_tglc_multisector(
         if len(sec_tab) == 0:
             return None, []
 
-        # STScI S3 HLSP covers TESS Sectors 1-27
+        # STScI S3 HLSP covers TESS Sectors 1-55
         targets = [
             (int(r["sector"]), int(r["camera"]), int(r["ccd"]))
             for r in sec_tab
-            if int(min_sector) <= int(r["sector"]) <= 27
+            if int(min_sector) <= int(r["sector"]) <= 55
         ][:max_sectors]
         if not targets:
             return None, []
@@ -374,24 +374,30 @@ def fetch_s3_tglc_multisector(
         for gid in dict.fromkeys(cand_gids):
             out_dir = Path(cache_dir) / "s3_multi" / gid
             out_dir.mkdir(parents=True, exist_ok=True)
-            gpad = gid.zfill(21)
+            # TGLC S3 folders prepend "00" before splitting into 4-digit chunks, even for <19-digit Gaia IDs
+            gpad_cands = list(dict.fromkeys([("00" + gid).ljust(16, "0"), gid.zfill(21)]))
 
             def _fetch_one(sec_cam_ccd):
                 s, cam, ccd = sec_cam_ccd
                 dst = out_dir / f"s{s:04d}_cam{cam}_ccd{ccd}.fits"
                 if not dst.exists() or dst.stat().st_size < 4096:
-                    key = (
-                        f"mast/hlsp/tglc/s{s:04d}/cam{cam}-ccd{ccd}/"
-                        f"{gpad[0:4]}/{gpad[4:8]}/{gpad[8:12]}/{gpad[12:16]}/"
-                        f"hlsp_tglc_tess_ffi_gaiaid-{gid}-s{s:04d}-cam{cam}-ccd{ccd}_tess_v1_llc.fits"
-                    )
-                    try:
-                        r = sess.get(base + key, timeout=15)
-                        if r.status_code != 200 or len(r.content) < 4096:
-                            return None
-                        dst.write_bytes(r.content)
-                    except Exception:
+                    fetched_bytes = None
+                    for gpad in gpad_cands:
+                        key = (
+                            f"mast/hlsp/tglc/s{s:04d}/cam{cam}-ccd{ccd}/"
+                            f"{gpad[0:4]}/{gpad[4:8]}/{gpad[8:12]}/{gpad[12:16]}/"
+                            f"hlsp_tglc_tess_ffi_gaiaid-{gid}-s{s:04d}-cam{cam}-ccd{ccd}_tess_v1_llc.fits"
+                        )
+                        try:
+                            r = sess.get(base + key, timeout=15)
+                            if r.status_code == 200 and len(r.content) >= 4096:
+                                fetched_bytes = r.content
+                                break
+                        except Exception:
+                            continue
+                    if fetched_bytes is None:
                         return None
+                    dst.write_bytes(fetched_bytes)
                 return (s, dst)
 
             with ThreadPoolExecutor(max_workers=max_workers) as pool:
