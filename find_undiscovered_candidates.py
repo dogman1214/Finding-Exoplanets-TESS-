@@ -1233,9 +1233,10 @@ def screen_gaia_dr4_mk_dwarfs(
                 pass
 
     def _build_gaia_q(table_name):
-        # Avoid server-side ORDER BY on wide cones so ESA TAP finishes in ~2s; sort locally in Python
+        # Keep sync TAP row cap <= 2000 and avoid server-side ORDER BY so ESA finishes in ~2s
+        top_n = min(2000, max(int(max_targets * 3), 50))
         return f"""
-        SELECT TOP {int(max_targets * 3)}
+        SELECT TOP {top_n}
             source_id, ra, dec, b, ecl_lat, phot_g_mean_mag, bp_rp, parallax, ruwe
         FROM {table_name}
         WHERE CONTAINS(POINT('ICRS', ra, dec), CIRCLE('ICRS', {float(ra_deg)}, {float(dec_deg)}, {float(radius_deg)})) = 1
