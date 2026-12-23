@@ -350,8 +350,8 @@ def _is_cataloged_vsx(ra, dec, radius_deg=0.01):
     return False
 
 
-def _run_neb_checks(tic, sector, meta, bls_res, metrics, cnn_score=None, extra_sectors=()):
-    """Verify the dip sits on target rather than a neighboring eclipsing binary."""
+def _run_neb_checks(tic, sector, meta, bls_res, metrics, cnn_score=None, extra_sectors=(), max_extra_checks=3):
+    """Verify the dip sits on target across up to 4 sectors rather than a neighboring eclipsing binary."""
     ra, dec = meta.get("ra"), meta.get("dec")
     if not str(tic).isdigit() and (ra is None or dec is None):
         return True, None, None
@@ -372,19 +372,24 @@ def _run_neb_checks(tic, sector, meta, bls_res, metrics, cnn_score=None, extra_s
             cnn_score=cnn_score, centroid_res=centroid_res,
         )
 
-    for sec2 in extra_sectors:
-        if sec2 == sector:
+    checked_extra = 0
+    for sec2 in dict.fromkeys(int(x) for x in extra_sectors if x is not None):
+        if sec2 == int(sector):
             continue
         neb2 = check_centroid_shift(
             tic, sec2, bls_res["period"], bls_res["t0"], bls_res["duration"], ra=ra, dec=dec,
         )
-        if neb2 and neb2.get("is_neb"):
-            print(f"TIC {tic}: rejected by 2nd-sector (S{sec2}) NEB check ({neb2['diff_peak_offset_px']:.2f}px)")
+        if neb2 is None:
+            continue
+        checked_extra += 1
+        if neb2.get("is_neb"):
+            print(f"TIC {tic}: rejected by extra-sector (S{sec2}) NEB check ({neb2['diff_peak_offset_px']:.2f}px)")
             return False, neb2, _archive_record(
                 tic, sec2, meta, "neb_offset", bls_res=bls_res, metrics=metrics,
                 cnn_score=cnn_score, centroid_res=neb2,
             )
-        break
+        if checked_extra >= max_extra_checks:
+            break
 
     return True, centroid_res, None
 
@@ -550,6 +555,7 @@ def _finalize_candidate(tic, sector, time, detrended, meta, bls_res, metrics, cn
                     metrics = met_c
                     cnn_score = sc_c
                     n_sectors = len(loaded_secs)
+                    extra_sectors = tuple(dict.fromkeys(list(loaded_secs) + list(extra_sectors)))
                 else:
                     print(f"TIC {tic}: collapsed in {len(loaded_secs)}-sector S3 check (likely TESS systematic/noise)")
                     return None, _archive_record(
@@ -686,7 +692,7 @@ def _bls_fold_worker(item):
         return ("skip", None)
 
 
-def _vet_lightcurve_batch(items, model, cnn_threshold=0.72, max_noise=0.12, run_triceratops=True, max_workers=None):
+def _vet_lightcurve_batch(items, model, cnn_threshold=0.72, max_noise=0.12, run_triceratops=True, max_workers=None, skip_eb_verify=False):
     """Parallel BLS + gate pass across CPU cores, then single batched CNN pass + pixel vetting."""
     if not items:
         return [], [], []
@@ -747,15 +753,22 @@ def _vet_lightcurve_batch(items, model, cnn_threshold=0.72, max_noise=0.12, run_
             elif arch:
                 archived.append(arch)
 
-    for eb in eb_checks:
-        disc, eb_arch = _verify_eb_discovery(
-            eb["tic"], eb["sector"], eb["meta"], eb["bls_res"], eb["metrics"],
-            eb["reason"], extra_sectors=eb["extra_sectors"],
-        )
-        if disc is not None:
-            discoveries.append(disc)
-        elif eb_arch is not None:
-            archived.append(eb_arch)
+    if skip_eb_verify:
+        for eb in eb_checks:
+            archived.append(_archive_record(
+                eb["tic"], eb["sector"], eb["meta"], eb["reason"],
+                bls_res=eb["bls_res"], metrics=eb["metrics"],
+            ))
+    else:
+        for eb in eb_checks:
+            disc, eb_arch = _verify_eb_discovery(
+                eb["tic"], eb["sector"], eb["meta"], eb["bls_res"], eb["metrics"],
+                eb["reason"], extra_sectors=eb["extra_sectors"],
+            )
+            if disc is not None:
+                discoveries.append(disc)
+            elif eb_arch is not None:
+                archived.append(eb_arch)
 
     return results, archived, discoveries
 
@@ -1360,6 +1373,8 @@ def screen_s3_tglc_bulk(
     max_noise=0.12,
     run_triceratops=True,
     extra_sectors=None,
+    skip_eb_verify=False,
+    skip_keys=0,
 ):
     """
     High-throughput faint-star scan: pulls pre-extracted TGLC FITS directly from STScI S3,
@@ -1390,6 +1405,7 @@ def screen_s3_tglc_bulk(
             max_tmag=max_tmag,
             max_stars=max_stars_per_ccd,
             exclude_tics=excluded,
+            skip_keys=skip_keys,
             enrich_meta=False,
         )
         if not entries:
@@ -1487,7 +1503,8 @@ def screen_s3_tglc_bulk(
             items.append((ent["tic"], sector, lc, meta, sec_extra, float(per_gpu[i])))
 
         res, arch, disc = _vet_lightcurve_batch(
-            items, model, cnn_threshold=cnn_threshold, max_noise=max_noise, run_triceratops=run_triceratops,
+            items, model, cnn_threshold=cnn_threshold, max_noise=max_noise,
+            run_triceratops=run_triceratops, skip_eb_verify=skip_eb_verify,
         )
         disc_tics = {str(d["tic"]) for d in disc}
         sec_archived.extend(a for a in arch if str(a.get("tic")) not in disc_tics)
@@ -1526,6 +1543,8 @@ if __name__ == "__main__":
     parser.add_argument("--min-sector", type=int, default=14)
     parser.add_argument("--max-sectors", type=int, default=13)
     parser.add_argument("--no-triceratops", action="store_true")
+    parser.add_argument("--skip-eb-verify", action="store_true", help="Archive EB triggers directly without slow Tesscut/VSX checks.")
+    parser.add_argument("--skip-keys", type=int, default=0, help="Skip first N S3 keys per CCD to continue past earlier slices.")
     args = parser.parse_args()
 
     if args.s3_bulk:
@@ -1537,6 +1556,8 @@ if __name__ == "__main__":
             gpu_snr_threshold=args.gpu_snr,
             cnn_threshold=args.cnn_threshold,
             run_triceratops=not args.no_triceratops,
+            skip_eb_verify=args.skip_eb_verify,
+            skip_keys=args.skip_keys,
         )
     elif args.gaia_mk:
         screen_gaia_dr4_mk_dwarfs(
