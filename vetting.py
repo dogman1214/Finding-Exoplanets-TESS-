@@ -113,6 +113,23 @@ def compute_vetting_metrics(
     transit_cycles, cycle_counts = np.unique(cycle[in_transit], return_counts=True)
     n_transits = int(np.sum(cycle_counts >= 2))
 
+    # Per-cycle depth check catches P/2 or P/3 EB aliases where flat cycles pull down median depth
+    n_deep_cycles = 0
+    n_flat_cycles = 0
+    if n_transits >= 4:
+        cy_depths = []
+        for cy_id, cy_cnt in zip(transit_cycles, cycle_counts):
+            if cy_cnt >= 3:
+                c_fl = detrended_flux[in_transit & (cycle == cy_id)]
+                cy_depths.append(oot_med - float(np.median(c_fl)))
+        if len(cy_depths) >= 4:
+            cy_arr = np.asarray(cy_depths, dtype=np.float64)
+            hi_ref = float(np.percentile(cy_arr, 85))
+            if hi_ref > 0.015:
+                n_deep_cycles = int(np.sum(cy_arr > max(0.012, 0.55 * hi_ref)))
+                n_flat_cycles = int(np.sum(cy_arr < 0.20 * hi_ref))
+    period_alias_flag = float(n_deep_cycles >= 2 and n_flat_cycles >= 2)
+
     # 1. Odd-even depth difference in sigma (catches 2x period eclipsing binaries)
     odd_pts = detrended_flux[in_transit & ((cycle % 2) == 1)]
     even_pts = detrended_flux[in_transit & ((cycle % 2) == 0)]
@@ -174,6 +191,7 @@ def compute_vetting_metrics(
         "bls_sde": float(bls_sde),
         "n_transits": n_transits,
         "n_in_transit": n_in_transit,
+        "period_alias_flag": period_alias_flag,
         "odd_even_sigma": odd_even_sigma,
         "secondary_snr": best_sec_snr,
         "sec_to_prim_ratio": sec_to_prim_ratio,
@@ -404,6 +422,8 @@ def passes_hard_vetting(m):
         return False, "too_few_transits"
     if m["depth"] <= 0.0002 or m["transit_snr"] < 5.0:
         return False, "low_snr"
+    if m.get("period_alias_flag", 0.0) > 0.5:
+        return False, "period_alias"
     if m["odd_even_sigma"] > 3.5:
         return False, "odd_even_mismatch"
     if (m["secondary_snr"] > 4.0 and m["sec_to_prim_ratio"] > 0.25) or (m["secondary_snr"] > 6.5 and m["sec_to_prim_ratio"] > 0.08):
