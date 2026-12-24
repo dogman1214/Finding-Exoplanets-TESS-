@@ -433,3 +433,71 @@ def passes_hard_vetting(m):
     if m["implied_rjup"] > 2.5:
         return False, "companion_too_large"
     return True, "ok"
+
+
+def check_tglc_psf_aper_conservation(fits_path, period, t0, duration):
+    """
+    Catch TGLC sub-pixel PSF/pointing dipoles and background spikes by checking that a
+    PSF dip is also visible in cal_aper_flux and is not driven by a background excursion.
+    Returns (is_ok, reason, stats_dict).
+    """
+    from pathlib import Path
+    from astropy.io import fits
+    from wotan import flatten
+
+    if not fits_path or not Path(fits_path).exists():
+        return True, "no_fits", {}
+
+    try:
+        with fits.open(fits_path, memmap=False) as hdul:
+            d = hdul[1].data
+            cols = d.columns.names
+            if not all(c in cols for c in ("time", "cal_psf_flux", "cal_aper_flux")):
+                return True, "missing_cols", {}
+            q = (d["TESS_flags"] == 0) & (d["TGLC_flags"] == 0) if ("TESS_flags" in cols and "TGLC_flags" in cols) else np.ones(len(d["time"]), dtype=bool)
+            tm = np.asarray(d["time"][q], dtype=np.float64)
+            fp = np.asarray(d["cal_psf_flux"][q], dtype=np.float64)
+            fa = np.asarray(d["cal_aper_flux"][q], dtype=np.float64)
+            bg = np.asarray(d["background"][q], dtype=np.float64) if "background" in cols else None
+
+        ok = np.isfinite(tm) & np.isfinite(fp) & np.isfinite(fa) & (fp > 0) & (fa > 0)
+        if np.sum(ok) < 100:
+            return True, "too_few_pts", {}
+        tm, fp, fa = tm[ok], fp[ok], fa[ok]
+        bg = bg[ok] if bg is not None else None
+
+        ph = ((tm - t0) / period + 0.5) % 1.0 - 0.5
+        mi = np.abs(ph) * period <= 0.5 * duration
+        if np.sum(mi) < 4 or np.sum(~mi) < 30:
+            return True, "too_few_in_transit", {}
+
+        def _dip_snr(arr):
+            med_all = float(np.nanmedian(arr))
+            if not np.isfinite(med_all) or med_all <= 0:
+                return 0.0, 0.0
+            det = flatten(tm, arr / med_all, window_length=0.75, method="biweight", break_tolerance=0.5)
+            good = np.isfinite(det)
+            m_in = mi & good
+            m_oot = (~mi) & good
+            if np.sum(m_in) < 3 or np.sum(m_oot) < 20:
+                return 0.0, 0.0
+            dp = 1.0 - float(np.median(det[m_in]))
+            mad = max(float(median_abs_deviation(det[m_oot], scale="normal")), 1e-5)
+            return dp, (dp / mad) * float(np.sqrt(np.sum(m_in)))
+
+        dp_psf, sn_psf = _dip_snr(fp)
+        dp_ap, sn_ap = _dip_snr(fa)
+        dp_bg, sn_bg = _dip_snr(bg) if (bg is not None and np.all(np.isfinite(bg))) else (0.0, 0.0)
+        stats = {
+            "dp_psf": dp_psf, "sn_psf": sn_psf,
+            "dp_ap": dp_ap, "sn_ap": sn_ap,
+            "dp_bg": dp_bg, "sn_bg": sn_bg,
+            "ap_psf_ratio": dp_ap / max(dp_psf, 1e-6),
+        }
+        if abs(dp_bg) > 0.03 and abs(sn_bg) > 10.0:
+            return False, "sky_scattered_light_artifact", stats
+        if sn_psf >= 5.0 and dp_psf > 0.002 and (dp_ap / max(dp_psf, 1e-6)) < 0.18 and sn_ap < 2.0:
+            return False, "psf_dipole_artifact", stats
+        return True, "ok", stats
+    except Exception:
+        return True, "check_error", {}

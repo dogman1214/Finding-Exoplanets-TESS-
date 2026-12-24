@@ -44,6 +44,7 @@ from vetting import (
     check_centroid_shift,
     compute_vetting_metrics,
     passes_hard_vetting,
+    check_tglc_psf_aper_conservation,
     run_bls_search,
     run_tls_refinement,
     run_triceratops_vetting,
@@ -506,10 +507,21 @@ def _verify_eb_discovery(tic, sector, meta, bls_res, metrics, reason, extra_sect
 
 
 def _finalize_candidate(tic, sector, time, detrended, meta, bls_res, metrics, cnn_score, run_triceratops=True, extra_sectors=(), model=None, cnn_threshold=0.72):
-    """Verify multi-sector S3 persistence (when available), then run pixel NEB vetting, TLS, and TRICERATOPS."""
+    """Verify TGLC flux conservation and multi-sector S3 persistence, then run pixel NEB vetting, TLS, and TRICERATOPS."""
     tmag = meta.get("tmag")
     ra, dec = meta.get("ra"), meta.get("dec")
     n_sectors = 1 + len([x for x in extra_sectors if x != sector])
+
+    if meta.get("fits_path"):
+        cons_ok, cons_reason, cons_stats = check_tglc_psf_aper_conservation(
+            meta["fits_path"], bls_res["period"], bls_res["t0"], bls_res["duration"],
+        )
+        if not cons_ok:
+            print(f"TIC {tic}: rejected by TGLC flux-conservation check ({cons_reason}, ap/psf={cons_stats.get('ap_psf_ratio', 0):.2f}, bg={cons_stats.get('dp_bg', 0)*100:+.1f}%)")
+            return None, _archive_record(
+                tic, sector, meta, cons_reason,
+                bls_res=bls_res, metrics=metrics, cnn_score=cnn_score,
+            )
 
     if model is not None and not str(meta.get("author", "")).startswith("TGLC_S3_") and (meta.get("gaia_id") or extra_sectors):
         stitched_lc, loaded_secs = fetch_s3_tglc_multisector(tic, gaia_id=meta.get("gaia_id"), max_sectors=13)

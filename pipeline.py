@@ -55,6 +55,7 @@ def _read_tglc_fits(fp, sector_num=None, min_tmag=None, max_tmag=None):
         "gaia_id": gaia_id,
         "sector": hdr.get("SECTOR", sector_num),
         "author": "TGLC_PSF",
+        "fits_path": str(fp),
     }
     return tic, time, flux_masked, good, meta
 
