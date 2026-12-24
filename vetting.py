@@ -124,11 +124,13 @@ def compute_vetting_metrics(
     else:
         odd_even_sigma = 0.0
 
-    # 2. Secondary eclipse scan outside primary (catches EBs even on slightly eccentric orbits)
-    sec_centers = np.linspace(0.20, 0.80, 49) - 0.5  # wraps outside |phase| < 0.2? wait: 0.2..0.8 -> -0.3..0.3, we want |phase| >= 0.18
+    # 2. Secondary eclipse scan outside primary (fine step so narrow eccentric eclipses are not missed)
+    sec_step = max(0.002, half_dur_phase * 0.75)
+    n_side = int(min(180, max(40, np.ceil(0.32 / sec_step))))
+    sec_grid = np.concatenate([np.linspace(-0.5, -0.18, n_side), np.linspace(0.18, 0.5, n_side)])
     best_sec_snr = 0.0
     best_sec_depth = 0.0
-    for c in np.concatenate([np.linspace(-0.5, -0.18, 25), np.linspace(0.18, 0.5, 25)]):
+    for c in sec_grid:
         sec_mask = np.abs(phase - c) <= half_dur_phase
         if np.sum(sec_mask) >= 3:
             s_depth = oot_med - float(np.median(detrended_flux[sec_mask]))
@@ -404,7 +406,7 @@ def passes_hard_vetting(m):
         return False, "low_snr"
     if m["odd_even_sigma"] > 3.5:
         return False, "odd_even_mismatch"
-    if m["secondary_snr"] > 4.0 and m["sec_to_prim_ratio"] > 0.25:
+    if (m["secondary_snr"] > 4.0 and m["sec_to_prim_ratio"] > 0.25) or (m["secondary_snr"] > 6.5 and m["sec_to_prim_ratio"] > 0.08):
         return False, "secondary_eclipse"
     if m["rot_match"] > 0.5 and m["oot_wave_ratio"] > 0.4:
         return False, "rotation_spot_harmonic"
