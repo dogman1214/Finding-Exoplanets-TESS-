@@ -141,7 +141,25 @@ def compute_vetting_metrics(
     else:
         odd_even_sigma = 0.0
 
+    # 1b. Odd-even mid-eclipse phase offset catches P/2-aliased eccentric equal-depth EBs
+    odd_even_phase_sigma = 0.0
+    if len(odd_pts) >= 4 and len(even_pts) >= 4 and depth > 0.005:
+        wide_half = min(0.08, 1.8 * half_dur_phase)
+        odd_w = (np.abs(phase) <= wide_half) & ((cycle % 2) == 1)
+        even_w = (np.abs(phase) <= wide_half) & ((cycle % 2) == 0)
+        if np.sum(odd_w) >= 6 and np.sum(even_w) >= 6:
+            wo = np.clip(oot_med - detrended_flux[odd_w], 0.0, None)
+            we = np.clip(oot_med - detrended_flux[even_w], 0.0, None)
+            if float(np.sum(wo)) > 0 and float(np.sum(we)) > 0:
+                po = float(np.sum(phase[odd_w] * wo) / np.sum(wo))
+                pe = float(np.sum(phase[even_w] * we) / np.sum(we))
+                # Use flux-weighted RMS phase spread as a conservative error scale
+                dt_min = abs(po - pe) * period * 1440.0
+                if dt_min > 25.0 and abs(po - pe) > 0.25 * (2.0 * half_dur_phase):
+                    odd_even_phase_sigma = float(abs(po - pe) / max(half_dur_phase, 1e-5))
+
     # 2. Secondary eclipse scan outside primary (fine step so narrow eccentric eclipses are not missed)
+
     sec_step = max(0.002, half_dur_phase * 0.75)
     n_side = int(min(180, max(40, np.ceil(0.32 / sec_step))))
     sec_grid = np.concatenate([np.linspace(-0.5, -0.18, n_side), np.linspace(0.18, 0.5, n_side)])
@@ -193,6 +211,7 @@ def compute_vetting_metrics(
         "n_in_transit": n_in_transit,
         "period_alias_flag": period_alias_flag,
         "odd_even_sigma": odd_even_sigma,
+        "odd_even_phase_sigma": odd_even_phase_sigma,
         "secondary_snr": best_sec_snr,
         "sec_to_prim_ratio": sec_to_prim_ratio,
         "rot_period": rot_period,
@@ -407,6 +426,7 @@ def run_triceratops_vetting(tic_id, sectors, time, flux, period, t0, transit_dep
         flux_err_0=err_eval,
         P_orb=float(period),
         exptime=max(dt, 0.00139),
+        N=250000,
         verbose=0,
     )
     return {
@@ -426,6 +446,8 @@ def passes_hard_vetting(m):
         return False, "period_alias"
     if m["odd_even_sigma"] > 3.5:
         return False, "odd_even_mismatch"
+    if m.get("odd_even_phase_sigma", 0.0) > 0.55:
+        return False, "eccentric_half_period_eb"
     if (m["secondary_snr"] > 4.0 and m["sec_to_prim_ratio"] > 0.25) or (m["secondary_snr"] > 6.5 and m["sec_to_prim_ratio"] > 0.08):
         return False, "secondary_eclipse"
     if m["rot_match"] > 0.5 and m["oot_wave_ratio"] > 0.4:
